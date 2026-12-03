@@ -271,6 +271,14 @@ def _references(value: object) -> tuple[str, ...]:
             or parsed.password is not None
         ):
             raise ValueError("references must be HTTP(S) URLs without credentials")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                "references must be HTTP(S) URLs without credentials"
+            ) from exc
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("references must be HTTP(S) URLs without credentials")
         result.append(url)
     return tuple(dict.fromkeys(result))
 

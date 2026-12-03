@@ -8,7 +8,11 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from ..storage import Storage
-from .models import SecurityObservation
+from .models import (
+    SecurityObservation,
+    observation_content_hash,
+    observation_evidence_hash,
+)
 
 
 MAX_ANALYSIS_REPORT_BYTES = 10 * 1024 * 1024
@@ -62,13 +66,14 @@ class AnalysisRepository:
         observation: SecurityObservation,
         now: str,
     ) -> bool:
+        content = _observation_content(observation)
         references = json.dumps(observation.references, ensure_ascii=False)
         existing = connection.execute(
-            "SELECT references_json FROM analysis_observations "
-            "WHERE observation_id=?",
+            "SELECT * FROM analysis_observations WHERE observation_id=?",
             (observation.observation_id,),
         ).fetchone()
         if existing is None:
+            content_hash = observation_content_hash(content)
             connection.execute(
                 "INSERT INTO analysis_observations("
                 "observation_id, program_id, fingerprint, category, title, "
@@ -76,8 +81,9 @@ class AnalysisRepository:
                 "asset_criticality, exposure, cve_ids_json, cwe_ids_json, "
                 "attack_ids_json, source, collected_at, confidence, evidence_quality, "
                 "verification_status, references_json, missing_fields_json, "
-                "created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "content_hash, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
                 "?, ?, ?, ?, ?)",
                 (
                     observation.observation_id,
@@ -102,6 +108,7 @@ class AnalysisRepository:
                     observation.verification_status.value,
                     references,
                     json.dumps(observation.missing_fields),
+                    content_hash,
                     now,
                     now,
                 ),
@@ -113,28 +120,40 @@ class AnalysisRepository:
                     (*json.loads(existing["references_json"]), *observation.references)
                 )
             )
+            updated_content = dict(existing)
+            for column in (
+                "description",
+                "target",
+                "product",
+                "product_version",
+                "reported_severity",
+                "asset_criticality",
+                "exposure",
+                "confidence",
+                "evidence_quality",
+            ):
+                if updated_content[column] is None:
+                    updated_content[column] = content[column]
+            updated_content["references_json"] = merged_references
+            content_hash = observation_content_hash(updated_content)
             connection.execute(
                 "UPDATE analysis_observations SET "
-                "description=COALESCE(description, ?), "
-                "target=COALESCE(target, ?), product=COALESCE(product, ?), "
-                "product_version=COALESCE(product_version, ?), "
-                "reported_severity=COALESCE(reported_severity, ?), "
-                "asset_criticality=COALESCE(asset_criticality, ?), "
-                "exposure=COALESCE(exposure, ?), "
-                "confidence=COALESCE(confidence, ?), "
-                "evidence_quality=COALESCE(evidence_quality, ?), "
-                "references_json=?, updated_at=? WHERE observation_id=?",
+                "description=?, target=?, product=?, product_version=?, "
+                "reported_severity=?, asset_criticality=?, exposure=?, confidence=?, "
+                "evidence_quality=?, references_json=?, content_hash=?, updated_at=? "
+                "WHERE observation_id=?",
                 (
-                    observation.description,
-                    observation.target,
-                    observation.product,
-                    observation.product_version,
-                    observation.reported_severity,
-                    observation.asset_criticality,
-                    observation.exposure,
-                    observation.confidence,
-                    observation.evidence_quality,
+                    updated_content["description"],
+                    updated_content["target"],
+                    updated_content["product"],
+                    updated_content["product_version"],
+                    updated_content["reported_severity"],
+                    updated_content["asset_criticality"],
+                    updated_content["exposure"],
+                    updated_content["confidence"],
+                    updated_content["evidence_quality"],
                     json.dumps(merged_references, ensure_ascii=False),
+                    content_hash,
                     now,
                     observation.observation_id,
                 ),
@@ -149,7 +168,20 @@ class AnalysisRepository:
                 separators=(",", ":"),
                 allow_nan=False,
             )
-            evidence_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            evidence_status = item.asserted_status or "UNVERIFIED"
+            evidence_references = json.dumps(item.references, ensure_ascii=False)
+            evidence_hash = observation_evidence_hash(
+                {
+                    "observation_id": observation.observation_id,
+                    "source": item.source,
+                    "source_record_id": item.source_record_id,
+                    "collected_at": item.collected_at,
+                    "confidence": item.confidence,
+                    "verification_status": evidence_status,
+                    "evidence_json": encoded,
+                    "references_json": evidence_references,
+                }
+            )
             connection.execute(
                 "INSERT OR IGNORE INTO analysis_observation_evidence("
                 "observation_id, source, source_record_id, collected_at, confidence, "
@@ -161,10 +193,10 @@ class AnalysisRepository:
                     item.source_record_id,
                     item.collected_at,
                     item.confidence,
-                    item.asserted_status or "UNVERIFIED",
+                    evidence_status,
                     encoded,
                     evidence_hash,
-                    json.dumps(item.references, ensure_ascii=False),
+                    evidence_references,
                     now,
                 ),
             )
@@ -228,7 +260,7 @@ class AnalysisRepository:
                 "WHERE r.operation='analysis:run' ORDER BY r.id DESC LIMIT 1"
             ).fetchone()
         return {
-            "schema_version": 10,
+            "schema_version": 11,
             "observations": observations,
             "evidence_items": evidence,
             "completed_analysis_runs": runs,
@@ -327,10 +359,12 @@ class AnalysisRepository:
         with self.storage.connect() as connection:
             integrity = connection.execute("PRAGMA quick_check").fetchall()
             observations = connection.execute(
-                "SELECT observation_id, fingerprint FROM analysis_observations"
+                "SELECT * FROM analysis_observations"
             ).fetchall()
             evidence_rows = connection.execute(
-                "SELECT id, evidence_json, evidence_hash FROM analysis_observation_evidence"
+                "SELECT id, observation_id, source, source_record_id, collected_at, "
+                "confidence, verification_status, evidence_json, evidence_hash, "
+                "references_json FROM analysis_observation_evidence"
             ).fetchall()
             snapshots = connection.execute(
                 "SELECT run_id, report_json, report_hash FROM analysis_run_snapshots"
@@ -345,8 +379,19 @@ class AnalysisRepository:
         for row in observations:
             if row["observation_id"] != f"obs_{row['fingerprint']}":
                 errors.append(f"observation identity mismatch: {row['observation_id']}")
+            try:
+                digest = observation_content_hash(dict(row))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                digest = None
+            if digest != row["content_hash"]:
+                errors.append(
+                    f"observation content hash mismatch: {row['observation_id']}"
+                )
         for row in evidence_rows:
-            digest = hashlib.sha256(row["evidence_json"].encode("utf-8")).hexdigest()
+            try:
+                digest = observation_evidence_hash(dict(row))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                digest = None
             if digest != row["evidence_hash"]:
                 errors.append(f"evidence hash mismatch: {row['id']}")
         for row in snapshots:
@@ -357,6 +402,33 @@ class AnalysisRepository:
             f"foreign key violation: {tuple(row)}" for row in foreign_key_errors
         )
         return {"checked": checked, "invalid": len(errors), "errors": errors}
+
+
+def _observation_content(observation: SecurityObservation) -> dict[str, object]:
+    return {
+        "observation_id": observation.observation_id,
+        "program_id": observation.program_id,
+        "fingerprint": observation.fingerprint,
+        "category": observation.category,
+        "title": observation.title,
+        "description": observation.description,
+        "target": observation.target,
+        "product": observation.product,
+        "product_version": observation.product_version,
+        "reported_severity": observation.reported_severity,
+        "asset_criticality": observation.asset_criticality,
+        "exposure": observation.exposure,
+        "cve_ids_json": observation.cve_ids,
+        "cwe_ids_json": observation.cwe_ids,
+        "attack_ids_json": observation.attack_ids,
+        "source": observation.source,
+        "collected_at": observation.collected_at,
+        "confidence": observation.confidence,
+        "evidence_quality": observation.evidence_quality,
+        "verification_status": observation.verification_status.value,
+        "references_json": observation.references,
+        "missing_fields_json": observation.missing_fields,
+    }
 
 
 def _observation_row(row: sqlite3.Row) -> dict[str, Any]:

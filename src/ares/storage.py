@@ -394,6 +394,78 @@ class Storage:
                             f"{status_error}"
                         )
                     raise
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 11:
+                observation_columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(analysis_observations)"
+                    )
+                }
+                if "content_hash" in observation_columns:
+                    row = connection.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key='migration.v11.backup_path'"
+                    ).fetchone()
+                    backup_path = row["value"] if row else None
+                    recovery_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        ("migration.v11.status", "recovery_required", recovery_at),
+                    )
+                    connection.commit()
+                    raise MigrationRecoveryRequired(
+                        "Found an incomplete v11 observation integrity migration. "
+                        "No automatic restore was performed. Preserve the active "
+                        "database and verify the recorded v10 backup before manual "
+                        "recovery"
+                        + (f": {backup_path}" if backup_path else ".")
+                    )
+
+                connection.commit()
+                pre_migration = self.backup(self.db_path.parent / "backups")
+                now = datetime.now(timezone.utc).isoformat()
+                for key, value in (
+                    ("migration.v11.backup_path", str(pre_migration)),
+                    ("migration.v11.status", "in_progress"),
+                ):
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now),
+                    )
+                connection.commit()
+
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v11(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                        ("complete", completed_at, "migration.v11.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value = ?, updated_at = ? "
+                            "WHERE key = ?",
+                            ("failed", failed_at, "migration.v11.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v11.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -1466,3 +1538,29 @@ def _migrate_to_v10(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute("PRAGMA user_version = 10")
+
+
+def _migrate_to_v11(connection: sqlite3.Connection) -> None:
+    from .analysis.models import (
+        observation_content_hash,
+        observation_evidence_hash,
+    )
+
+    connection.execute(
+        "ALTER TABLE analysis_observations ADD COLUMN content_hash TEXT"
+    )
+    rows = connection.execute("SELECT * FROM analysis_observations").fetchall()
+    for row in rows:
+        connection.execute(
+            "UPDATE analysis_observations SET content_hash=? WHERE observation_id=?",
+            (observation_content_hash(dict(row)), row["observation_id"]),
+        )
+    evidence_rows = connection.execute(
+        "SELECT * FROM analysis_observation_evidence"
+    ).fetchall()
+    for row in evidence_rows:
+        connection.execute(
+            "UPDATE analysis_observation_evidence SET evidence_hash=? WHERE id=?",
+            (observation_evidence_hash(dict(row)), row["id"]),
+        )
+    connection.execute("PRAGMA user_version = 11")

@@ -260,7 +260,7 @@ distincte via `ARES_OLLAMA_EMBEDDING_MODEL`. Voir
 [docs/phase5-rag.md](docs/phase5-rag.md) pour le schéma versionné, les filtres,
 les citations et les garanties de traitement des passages non fiables.
 
-SQLite migrations v7–v10 and manual recovery behavior are documented in
+SQLite migrations v7–v11 and manual recovery behavior are documented in
 [docs/sqlite-migration-recovery.md](docs/sqlite-migration-recovery.md).
 
 ## Phase 5, étape 4 — analyse et corrélation défensives
@@ -272,7 +272,7 @@ L'analyse n'effectue aucune requête réseau ni génération Ollama. Une CVE
 documentée n'est pas une preuve d'applicabilité; une correspondance de
 produit/version étaye une hypothèse sans confirmer l'exploitabilité. Voir
 [docs/phase5-analysis.md](docs/phase5-analysis.md) pour le schéma JSON, les
-statuts, la formule de risque et la récupération de migration v10.
+statuts, la formule de risque et les migrations v10/v11.
 
 ```text
 ares analysis status

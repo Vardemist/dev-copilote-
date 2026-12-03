@@ -126,11 +126,16 @@ def _safe_link(value: object) -> str:
         parsed = urlsplit(value)
     except ValueError:
         return "`unavailable`"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "`unavailable`"
     if (
         parsed.scheme not in {"https", "http"}
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
     ):
         return "`unavailable`"
     return f"<{html.escape(value, quote=True)}>"

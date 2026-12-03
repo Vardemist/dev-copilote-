@@ -143,3 +143,23 @@ storage.migrate()
 The restore intentionally returns all data to that v9 snapshot; retain the
 current database separately if it may contain later writes. If the active
 database is a clean v9, prefer retrying the migration rather than restoring.
+
+## Version 10 to version 11
+
+Version 11 adds an observation `content_hash` and changes evidence hashes to
+cover their persisted provenance, status, references, and canonical JSON
+payload. The migration preserves observation and evidence values, computes
+baseline hashes for the existing rows, and sets `user_version=11` in one
+`BEGIN IMMEDIATE` transaction. A pre-v11 backup and migration status are
+persisted before the transaction. A failure rolls back the added column and
+hash updates and records `migration.v11.status=failed` when possible; ARES
+never restores the backup automatically.
+
+Before upgrading an existing database, retain its current file and verify the
+pre-v11 backup if historical tampering is a concern. The migration must hash
+the current stored values and cannot determine whether those values had
+already been changed before a baseline existed. If the migration fails,
+`migration.v11.status` and `migration.v11.backup_path` record the outcome and
+recovery point. A `content_hash` column with `user_version < 11` is treated as
+a partial migration and raises `MigrationRecoveryRequired`; preserve the
+active database and inspect both it and the backup before any manual recovery.

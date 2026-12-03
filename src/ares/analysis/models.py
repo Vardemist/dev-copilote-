@@ -1,8 +1,87 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Mapping
+
+
+_OBSERVATION_CONTENT_COLUMNS = (
+    "observation_id",
+    "program_id",
+    "fingerprint",
+    "category",
+    "title",
+    "description",
+    "target",
+    "product",
+    "product_version",
+    "reported_severity",
+    "asset_criticality",
+    "exposure",
+    "cve_ids_json",
+    "cwe_ids_json",
+    "attack_ids_json",
+    "source",
+    "collected_at",
+    "confidence",
+    "evidence_quality",
+    "verification_status",
+    "references_json",
+    "missing_fields_json",
+)
+_OBSERVATION_JSON_COLUMNS = frozenset(
+    {
+        "cve_ids_json",
+        "cwe_ids_json",
+        "attack_ids_json",
+        "references_json",
+        "missing_fields_json",
+    }
+)
+_EVIDENCE_CONTENT_COLUMNS = (
+    "observation_id",
+    "source",
+    "source_record_id",
+    "collected_at",
+    "confidence",
+    "verification_status",
+    "evidence_json",
+    "references_json",
+)
+_EVIDENCE_JSON_COLUMNS = frozenset({"evidence_json", "references_json"})
+
+
+def observation_content_hash(values: Mapping[str, object]) -> str:
+    return _content_hash(
+        values, _OBSERVATION_CONTENT_COLUMNS, _OBSERVATION_JSON_COLUMNS
+    )
+
+
+def observation_evidence_hash(values: Mapping[str, object]) -> str:
+    return _content_hash(values, _EVIDENCE_CONTENT_COLUMNS, _EVIDENCE_JSON_COLUMNS)
+
+
+def _content_hash(
+    values: Mapping[str, object],
+    columns: tuple[str, ...],
+    json_columns: frozenset[str],
+) -> str:
+    content: dict[str, object] = {}
+    for column in columns:
+        value = values[column]
+        if column in json_columns and isinstance(value, str):
+            value = json.loads(value)
+        content[column] = value
+    encoded = json.dumps(
+        content,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 class VerificationStatus(StrEnum):

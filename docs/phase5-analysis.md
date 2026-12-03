@@ -160,6 +160,15 @@ snapshot, les clés étrangères SQLite et `PRAGMA quick_check`. Un rapport est
 limité à 10 MiB. Les exécutions échouées sont enregistrées sans produire un
 snapshot de succès.
 
+La migration additive v11 ajoute une empreinte canonique SHA-256 aux champs
+persistés de chaque observation et étend l'empreinte des preuves à leur
+provenance et leurs références. Elle conserve les valeurs existantes et
+recalcule uniquement ces empreintes de contrôle dans une transaction. Une
+sauvegarde préalable est conservée; aucune restauration automatique n'est
+effectuée. Les données présentes avant cette migration deviennent la base de
+référence et ne permettent pas, à elles seules, d'établir si une modification
+antérieure à la migration avait déjà eu lieu.
+
 ## Limites de sécurité
 
 Le moteur ne contacte aucune cible, ne collecte aucun renseignement externe,

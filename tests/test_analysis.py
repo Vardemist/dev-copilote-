@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from ares.analysis import AnalysisService, ObservationNormalizer
+from ares.analysis.models import observation_evidence_hash
 from ares.analysis.repository import AnalysisRepository
 from ares.cli import build_parser, main
 from ares.knowledge.models import KnowledgeSourceDefinition
@@ -18,7 +20,7 @@ from ares.phase4.service import IntelligenceService
 from ares.phase4.sources import CISA_KEV_URL, CVEORG_API, NVD_API, PublicIntelligenceSources
 from ares.rag.indexing import RagIndexer
 from ares.rag.repository import RagRepository
-from ares.storage import Storage
+from ares.storage import MigrationRecoveryRequired, Storage
 
 
 def _nvd_payload() -> dict:
@@ -362,6 +364,9 @@ def test_missing_advisory_is_unverified_and_does_not_trigger_network_access(
     assert cve["status"] == "UNVERIFIED"
     assert cve["official_cvss"] is None
     assert cve["risk"]["operational_score"] is None
+    observation = result.report["observations"][0]
+    assert observation["verification_status"] == "UNVERIFIED"
+    assert "product_version" in observation["missing_information"]
 
 
 def test_same_source_version_disagreement_is_reported_as_a_conflict(tmp_path: Path):
@@ -390,6 +395,463 @@ def test_same_source_version_disagreement_is_reported_as_a_conflict(tmp_path: Pa
 
     assert len(report["conflicts"]) == 1
     assert report["conflicts"][0]["type"] == "conflicting_version_evidence"
+    assert report["conflicts"][0]["sources"] == ["same-inventory"]
+    assert report["conflicts"][0]["collected_at"] == collected_at
+    assert set(report["conflicts"][0]["versions"]) == {"1.24.0", "1.25.0"}
+
+
+def test_cross_source_version_divergence_is_not_reported_as_a_conflict(
+    tmp_path: Path,
+):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    collected_at = datetime.now(timezone.utc).isoformat()
+    service.import_data(
+        program_id,
+        [
+            {
+                "title": f"Inventory version {version}",
+                "target": "https://example.test/",
+                "product": "nginx",
+                "product_version": version,
+                "source": source,
+                "collected_at": collected_at,
+                "evidence": {
+                    "source": source,
+                    "value": {"version": version},
+                },
+            }
+            for source, version in (
+                ("scanner-a", "1.24.0"),
+                ("scanner-b", "1.25.0"),
+            )
+        ],
+    )
+
+    report = service.run(program_id).report
+
+    assert len(report["conflicts"]) == 1
+    divergence = report["conflicts"][0]
+    assert divergence["type"] == "cross_source_version_divergence"
+    assert divergence["sources"] == ["scanner-a", "scanner-b"]
+    assert divergence["collected_at"] == collected_at
+    assert divergence["source_versions"] == [
+        {
+            "source": "scanner-a",
+            "collected_at": collected_at,
+            "version": "1.24.0",
+        },
+        {
+            "source": "scanner-b",
+            "collected_at": collected_at,
+            "version": "1.25.0",
+        },
+    ]
+
+
+def test_different_collection_times_are_not_reported_as_a_conflict(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    first_collected = datetime.now(timezone.utc)
+    service.import_data(
+        program_id,
+        [
+            {
+                "title": f"Inventory version {version}",
+                "target": "https://example.test/",
+                "product": "nginx",
+                "product_version": version,
+                "source": "same-inventory",
+                "collected_at": collected_at.isoformat(),
+                "evidence": {"value": {"version": version}},
+            }
+            for version, collected_at in (
+                ("1.24.0", first_collected),
+                ("1.25.0", first_collected + timedelta(seconds=1)),
+            )
+        ],
+    )
+
+    report = service.run(program_id).report
+
+    assert report["conflicts"] == []
+
+
+def test_verify_detects_tampering_with_multiple_observation_fields(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    service.import_data(
+        program_id,
+        [
+            {
+                "category": "vulnerability",
+                "title": "Original title",
+                "description": "Original description",
+                "target": "https://example.test/",
+                "product": "nginx",
+                "product_version": "1.24.0",
+                "severity": "high",
+                "criticality": 1.5,
+                "exposure": "public",
+                "cve_id": "CVE-2025-12345",
+                "cwe_id": "CWE-787",
+                "attack_id": "T1059",
+                "source": "test-source",
+                "collected_at": datetime.now(timezone.utc).isoformat(),
+                "confidence": 0.8,
+                "evidence_quality": 0.7,
+                "references": ["https://vendor.example/advisory"],
+                "evidence": {"value": {"version": "1.24.0"}},
+            }
+        ],
+    )
+    observation_id = service.list(program_id)[0]["observation_id"]
+    with storage.connect() as connection:
+        connection.execute(
+            "UPDATE analysis_observations SET category='changed', title='Tampered', "
+            "description='Tampered description', target='https://outside.example/', "
+            "product_version='9.9.9', reported_severity='LOW', confidence=0.1, "
+            "verification_status='CONFIRMED', references_json='[]', "
+            "missing_fields_json='[\"tampered\"]' WHERE observation_id=?",
+            (observation_id,),
+        )
+
+    result = service.verify()
+
+    assert result["invalid"] == 1
+    assert any("observation content hash mismatch" in error for error in result["errors"])
+
+
+def test_legitimate_observation_merge_updates_content_hash_atomically(
+    tmp_path: Path,
+):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    identity = {
+        "category": "vulnerability",
+        "title": "Nginx advisory",
+        "target": "https://example.test/",
+        "product": "nginx",
+        "product_version": "1.24.0",
+        "cve_id": "CVE-2025-12345",
+    }
+    service.import_data(program_id, [{**identity, "source": "scanner-a"}])
+    service.import_data(
+        program_id,
+        [
+            {
+                **identity,
+                "source": "scanner-b",
+                "description": "Additional details",
+                "references": ["https://vendor.example/advisory"],
+            }
+        ],
+    )
+
+    observation = service.list(program_id)[0]
+
+    assert observation["description"] == "Additional details"
+    assert observation["references"] == ["https://vendor.example/advisory"]
+    assert service.verify()["invalid"] == 0
+
+
+def test_observation_integrity_migration_backfills_without_changing_content(
+    tmp_path: Path,
+):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    service.import_data(
+        program_id,
+        [{"title": "Legacy observation", "source": "legacy"}],
+    )
+    observation_id = service.list(program_id)[0]["observation_id"]
+    with storage.connect() as connection:
+        before = dict(
+            connection.execute(
+                "SELECT * FROM analysis_observations WHERE observation_id=?",
+                (observation_id,),
+            ).fetchone()
+        )
+        connection.execute("ALTER TABLE analysis_observations DROP COLUMN content_hash")
+        connection.execute("PRAGMA user_version=10")
+
+    assert storage.migrate() == 11
+
+    with storage.connect() as connection:
+        after = dict(
+            connection.execute(
+                "SELECT * FROM analysis_observations WHERE observation_id=?",
+                (observation_id,),
+            ).fetchone()
+        )
+    before.pop("content_hash")
+    after.pop("content_hash")
+    assert after == before
+    assert service.verify()["invalid"] == 0
+    assert storage.get_setting("migration.v11.status") == "complete"
+
+
+def test_observation_integrity_migration_rolls_back_and_records_failure(
+    tmp_path: Path,
+):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    AnalysisService(storage).import_data(
+        program_id,
+        [{"title": "Malformed legacy content", "source": "legacy"}],
+    )
+    with storage.connect() as connection:
+        connection.execute("ALTER TABLE analysis_observations DROP COLUMN content_hash")
+        connection.execute(
+            "UPDATE analysis_observations SET cve_ids_json='not-json'"
+        )
+        connection.execute("PRAGMA user_version=10")
+
+    with pytest.raises(json.JSONDecodeError):
+        storage.migrate()
+
+    with storage.connect() as connection:
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(analysis_observations)"
+            )
+        }
+    assert "content_hash" not in columns
+    assert storage.get_setting("migration.v11.status") == "failed"
+    assert storage.get_setting("migration.v11.backup_path")
+
+
+def test_partial_observation_integrity_migration_requires_manual_recovery(
+    tmp_path: Path,
+):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    with storage.connect() as connection:
+        connection.execute("PRAGMA user_version=10")
+
+    with pytest.raises(MigrationRecoveryRequired, match="No automatic restore"):
+        storage.migrate()
+
+    assert storage.get_setting("migration.v11.status") == "recovery_required"
+    with storage.connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert "content_hash" in {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(analysis_observations)"
+            )
+        }
+
+
+def test_scope_exclusions_and_changed_scope_invalidate_authorization(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    now = datetime.now(timezone.utc).isoformat()
+    with storage.connect() as connection:
+        connection.execute(
+            "INSERT INTO scopes(program_id, rule, rule_type, allowed, source, created_at) "
+            "VALUES (?, 'https://example.test/private', 'excluded', 0, 'test', ?)",
+            (program_id, now),
+        )
+    manager = ScopeManager(storage)
+    manager.authorize_program(
+        program_id,
+        policy_reviewed=True,
+        active_allowed=False,
+        note="Reviewed test scope",
+    )
+
+    assert not manager.check(
+        program_id, "https://example.test/private", action="analyze_http_observation"
+    ).allowed
+    with storage.connect() as connection:
+        connection.execute(
+            "UPDATE scopes SET rule='https://changed.example' WHERE program_id=? "
+            "AND rule_type='included'",
+            (program_id,),
+        )
+    changed = manager.check(
+        program_id, "https://example.test/", action="analyze_http_observation"
+    )
+    assert not changed.allowed
+    assert changed.reason == "program scope changed since policy approval"
+
+
+def test_out_of_scope_import_is_retained_but_not_authorized_in_report(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=True)
+    service = _service(storage, with_advisory=False)
+    service.import_data(
+        program_id,
+        [
+            {
+                "title": "Out-of-scope observation",
+                "target": "https://outside.example/",
+                "source": "import",
+            }
+        ],
+    )
+
+    observation = service.run(program_id).report["observations"][0]
+
+    assert observation["target_in_scope"] is False
+    assert "target authorization or scope could not be verified" in observation[
+        "missing_information"
+    ]
+
+
+def test_import_rejects_malformed_reference_ports_and_sanitizes_evidence(
+    tmp_path: Path,
+):
+    normalizer = ObservationNormalizer()
+    with pytest.raises(ValueError, match="HTTP\\(S\\) URLs"):
+        normalizer.normalize(
+            1,
+            {"title": "Invalid URL", "references": ["https://example.test:99999"]},
+        )
+
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    service.import_data(
+        program_id,
+        [
+            {
+                "title": "Sanitized evidence",
+                "source": "test",
+                "evidence": {
+                    "value": {
+                        "authorization": "secret-value",
+                        "public": "safe-value",
+                    }
+                },
+            }
+        ],
+    )
+    evidence = service.list(program_id)[0]["evidence"][0]["evidence"]["value"]
+    assert evidence == {"public": "safe-value"}
+
+
+def test_snapshot_tampering_is_reported_and_never_returned(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = _service(storage, with_advisory=False)
+    run = service.run(program_id)
+    with storage.connect() as connection:
+        connection.execute(
+            "UPDATE analysis_run_snapshots SET report_json='{}' WHERE run_id=?",
+            (run.run_id,),
+        )
+
+    assert service.verify()["invalid"] == 1
+    with pytest.raises(sqlite3.DatabaseError, match="failed hash verification"):
+        service.report(run.run_id)
+
+
+def test_verify_detects_tampering_with_evidence_provenance(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    service.import_data(
+        program_id,
+        [
+            {
+                "title": "Evidence provenance",
+                "source": "trusted-import-label",
+                "evidence": {
+                    "source": "scanner-a",
+                    "source_record_id": "record-1",
+                    "value": {"banner": "nginx"},
+                },
+            }
+        ],
+    )
+    with storage.connect() as connection:
+        connection.execute(
+            "UPDATE analysis_observation_evidence SET source='scanner-b'"
+        )
+
+    result = service.verify()
+
+    assert result["invalid"] == 1
+    assert any("evidence hash mismatch" in error for error in result["errors"])
+
+
+def test_evidence_content_hash_is_independent_of_json_object_key_order():
+    common = {
+        "observation_id": "obs-test",
+        "source": "scanner-a",
+        "source_record_id": "record-1",
+        "collected_at": "2025-01-01T00:00:00+00:00",
+        "confidence": 0.8,
+        "verification_status": "UNVERIFIED",
+        "references_json": "[]",
+    }
+    first = {
+        **common,
+        "evidence_json": '{"value":{"alpha":1,"beta":2}}',
+    }
+    reordered = {
+        **common,
+        "evidence_json": '{"value":{"beta":2,"alpha":1}}',
+    }
+
+    assert observation_evidence_hash(first) == observation_evidence_hash(reordered)
+
+
+def test_analysis_does_not_retrieve_unverified_rag_documents(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    _knowledge_and_index(storage)
+    with storage.connect() as connection:
+        connection.execute(
+            "UPDATE knowledge_documents SET verification_status='unverified'"
+        )
+    service = AnalysisService(storage)
+    observation = ObservationNormalizer().normalize(
+        program_id,
+        {
+            "title": "Nginx version review",
+            "product": "nginx",
+            "cve_id": "CVE-2025-12345",
+        },
+    )
+
+    assert service._retrieve_documents(observation, 3) == []
+
+
+def test_import_file_rejects_malformed_and_oversized_json(tmp_path: Path):
+    storage = Storage(tmp_path / "analysis.db")
+    storage.migrate()
+    program_id = _program(storage, authorized=False)
+    service = AnalysisService(storage)
+    import_path = tmp_path / "observations.json"
+
+    import_path.write_text("{invalid", encoding="utf-8")
+    with pytest.raises(ValueError, match="valid UTF-8 JSON"):
+        service.import_file(program_id, import_path)
+
+    import_path.write_bytes(b" " * (5 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="5 MiB"):
+        service.import_file(program_id, import_path)
 
 
 def test_analysis_imports_existing_phase3_recon_findings_and_evidence(

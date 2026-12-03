@@ -919,7 +919,7 @@ class AnalysisService:
         return relations
 
     def _conflicts(self, observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        groups: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
         for observation in observations:
             if not (
                 observation.get("target")
@@ -927,38 +927,112 @@ class AnalysisService:
                 and observation.get("product_version")
             ):
                 continue
-            collected_at = observation.get("collected_at")
-            if collected_at is None:
+            provenance = [
+                (
+                    str(item.get("source") or observation.get("source") or "unknown"),
+                    item.get("collected_at") or observation.get("collected_at"),
+                )
+                for item in observation.get("evidence", [])
+            ]
+            if not provenance:
+                provenance = [
+                    (
+                        str(observation.get("source") or "unknown"),
+                        observation.get("collected_at"),
+                    )
+                ]
+            for source, collected_at in provenance:
+                if collected_at is None:
+                    continue
+                key = (
+                    str(observation["target"]).casefold(),
+                    str(observation["product"]).casefold(),
+                    _collection_identity(collected_at),
+                )
+                source_key = source.casefold()
+                source_group = groups.setdefault(key, {}).setdefault(
+                    source_key,
+                    {
+                        "source": source,
+                        "collected_at": str(collected_at),
+                        "versions": {},
+                        "observation_ids": [],
+                    },
+                )
+                version = str(observation["product_version"])
+                source_group["versions"].setdefault(version.casefold(), version)
+                source_group["observation_ids"].append(observation["observation_id"])
+
+        conflicts: list[dict[str, Any]] = []
+        for source_groups in groups.values():
+            divergent_sources = [
+                source_group
+                for source_group in source_groups.values()
+                if len(source_group["versions"]) > 1
+            ]
+            if divergent_sources:
+                for source_group in divergent_sources:
+                    versions = sorted(source_group["versions"].values())
+                    conflicts.append(
+                        {
+                            "observation_ids": list(
+                                dict.fromkeys(source_group["observation_ids"])
+                            ),
+                            "type": "conflicting_version_evidence",
+                            "confidence": 0.9,
+                            "rationale": (
+                                "The same source reported different versions for the "
+                                "same target and collection time; resolve this "
+                                "contradictory evidence before assessing applicability."
+                            ),
+                            "sources": [source_group["source"]],
+                            "collected_at": source_group["collected_at"],
+                            "versions": versions,
+                        }
+                    )
                 continue
-            key = (
-                str(observation["target"]).casefold(),
-                str(observation["product"]).casefold(),
-                str(collected_at),
-            )
-            groups.setdefault(key, []).append(observation)
-        conflicts = []
-        for group in groups.values():
-            versions = {
-                str(item["product_version"]).casefold()
-                for item in group
-                if item.get("product_version")
+
+            versions_by_source = [
+                (source_group, next(iter(source_group["versions"].values())))
+                for source_group in sorted(
+                    source_groups.values(),
+                    key=lambda item: item["source"].casefold(),
+                )
+                if source_group["versions"]
+            ]
+            distinct_versions = {
+                version.casefold() for _source_group, version in versions_by_source
             }
-            if len(versions) > 1:
+            if len(versions_by_source) > 1 and len(distinct_versions) > 1:
                 conflicts.append(
                     {
-                        "observation_ids": [
-                            item["observation_id"] for item in group
-                        ],
-                        "type": "conflicting_version_evidence",
-                        "confidence": 0.9,
+                        "observation_ids": list(
+                            dict.fromkeys(
+                                observation_id
+                                for source_group, _version in versions_by_source
+                                for observation_id in source_group["observation_ids"]
+                            )
+                        ),
+                        "type": "cross_source_version_divergence",
+                        "confidence": 0.5,
                         "rationale": (
-                            "Sources reported different versions for the same target, "
-                            "product, and collection time; resolve before "
-                            "assessing applicability."
+                            "Independent sources report different versions for the "
+                            "same target and collection time. This is a divergence, "
+                            "not by itself corruption or a contradiction."
                         ),
-                        "sources": list(
-                            dict.fromkeys(item.get("source") for item in group)
-                        ),
+                        "sources": [
+                            source_group["source"]
+                            for source_group, _version in versions_by_source
+                        ],
+                        "collected_at": versions_by_source[0][0]["collected_at"],
+                        "source_versions": [
+                            {
+                                "source": source_group["source"],
+                                "collected_at": source_group["collected_at"],
+                                "version": version,
+                            }
+                            for source_group, version in versions_by_source
+                        ],
                     }
                 )
         return conflicts
@@ -1038,14 +1112,31 @@ def _safe_http_url(value: object) -> str | None:
         parsed = urlsplit(value)
     except ValueError:
         return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
+        or (port is not None and not 1 <= port <= 65535)
     ):
         return None
     return value
+
+
+def _collection_identity(value: object) -> str:
+    if not isinstance(value, str):
+        return str(value)
+    try:
+        collected = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if collected.tzinfo is None:
+        collected = collected.replace(tzinfo=timezone.utc)
+    return collected.astimezone(timezone.utc).isoformat()
 
 
 def _weakness_ids(raw: dict[str, Any]) -> tuple[str, ...]:
