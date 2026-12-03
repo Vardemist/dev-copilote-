@@ -52,7 +52,7 @@ def _candidate(*, content: str = "Example content", published_at: str | None = N
 
 def _storage(tmp_path: Path) -> Storage:
     storage = Storage(tmp_path / "ares.db")
-    storage.migrate()
+    assert storage.migrate() == 10
     return storage
 
 
@@ -570,6 +570,21 @@ def test_v8_migration_preserves_existing_v7_documents(tmp_path: Path):
     assert repository.upsert(document) == "inserted"
 
     with storage.connect() as connection:
+        for table in (
+            "analysis_observation_evidence",
+            "analysis_run_snapshots",
+            "analysis_observations",
+        ):
+            connection.execute(f'DROP TABLE "{table}"')
+        for trigger in (
+            "rag_chunks_fts_insert",
+            "rag_chunks_fts_update",
+            "rag_chunks_fts_delete",
+        ):
+            connection.execute(f'DROP TRIGGER IF EXISTS "{trigger}"')
+        connection.execute("DROP TABLE IF EXISTS rag_chunks_fts")
+        for table in ("rag_embeddings", "rag_chunks", "rag_index_runs"):
+            connection.execute(f'DROP TABLE IF EXISTS "{table}"')
         for index in (
             "idx_knowledge_documents_type_published",
             "idx_knowledge_documents_source_external",
@@ -601,7 +616,7 @@ def test_v8_migration_preserves_existing_v7_documents(tmp_path: Path):
             )
         connection.execute("PRAGMA user_version = 7")
 
-    assert storage.migrate() == 8
+    assert storage.migrate() == 10
     documents = repository.search(source="nvd")
     assert len(documents) == 1
     assert documents[0]["external_id"] == "CVE-2025-12345"

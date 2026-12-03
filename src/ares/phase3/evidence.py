@@ -37,7 +37,7 @@ class EvidenceManager:
     ) -> tuple[int, bool]:
         if not kind.strip() or len(kind) > 100 or not source.strip() or len(source) > 500:
             raise ValueError("Evidence kind and source are required and size-limited")
-        safe_value = _sanitize(value)
+        safe_value = sanitize_evidence(value)
         encoded = json.dumps(safe_value, ensure_ascii=False, sort_keys=True)
         if len(encoded.encode("utf-8")) > MAX_EVIDENCE_BYTES:
             raise ValueError("Evidence exceeds the local storage limit")
@@ -87,7 +87,7 @@ class EvidenceManager:
         return result
 
 
-def _sanitize(value: object, *, depth: int = 0) -> Any:
+def sanitize_evidence(value: object, *, depth: int = 0) -> Any:
     if depth > 8:
         raise ValueError("Evidence nesting exceeds the supported depth")
     if value is None or isinstance(value, (bool, int, float)):
@@ -96,12 +96,12 @@ def _sanitize(value: object, *, depth: int = 0) -> Any:
         return value[:20_000]
     if isinstance(value, dict):
         return {
-            str(key)[:100]: _sanitize(item, depth=depth + 1)
+            str(key)[:100]: sanitize_evidence(item, depth=depth + 1)
             for key, item in value.items()
             if not SENSITIVE_KEY.search(str(key))
         }
     if isinstance(value, (list, tuple)):
         if len(value) > 1_000:
             raise ValueError("Evidence contains too many items")
-        return [_sanitize(item, depth=depth + 1) for item in value]
+        return [sanitize_evidence(item, depth=depth + 1) for item in value]
     raise ValueError(f"Unsupported evidence value type: {type(value).__name__}")

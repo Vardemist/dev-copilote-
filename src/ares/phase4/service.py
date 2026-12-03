@@ -117,6 +117,10 @@ class IntelligenceService:
             for row in rows
         ]
 
+    def cached_records(self) -> tuple[CVERecord, ...]:
+        """Return normalized cached advisories without making network requests."""
+        return self._cached_records()
+
     def analyze_program(
         self,
         program_id: int,

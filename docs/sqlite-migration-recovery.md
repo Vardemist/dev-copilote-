@@ -56,3 +56,90 @@ the database file only after validation succeeds. An invalid backup therefore
 does not replace the current file. If there is no verified pre-v7 backup, do
 not restore an arbitrary file; preserve both files and investigate their
 schema and version before proceeding.
+
+## Version 8 to version 9
+
+Before the v9 schema change, ARES commits the v8 database and creates a
+uniquely named, `PRAGMA quick_check`-validated backup. Its path and the
+`migration.v9.status=in_progress` marker are committed before migration starts.
+The path is recorded in `migration.v9.backup_path`. The RAG tables, indexes,
+FTS5 virtual table and triggers, `PRAGMA user_version=9`, and
+`migration.v9.status=complete` are applied inside one `BEGIN IMMEDIATE`
+transaction. The migration executes statements individually; it does not call
+`executescript()` inside this transaction because `executescript()` can commit
+pending work implicitly.
+
+If a migration statement fails, ARES rolls back the transaction, records
+`migration.v9.status=failed` when possible, and raises the original error. If
+the process stops abruptly, SQLite rolls back the open schema transaction; the
+status can remain `in_progress`. In either case, check `PRAGMA user_version`
+and the v9 table list. A clean v8 state can be retried with `storage.migrate()`;
+the retry makes a fresh backup and leaves earlier backup files in place. The
+migration never restores a backup automatically. If FTS5 is unavailable, the
+v9 schema can still complete without the optional FTS index; lexical search
+uses its local fallback.
+
+To confirm the retained recovery point, inspect the path in
+`migration.v9.backup_path`, verify its `PRAGMA quick_check` result is `ok`,
+and verify that it has `PRAGMA user_version = 8`. Existing knowledge source,
+document, version, quarantine, and collection data are not rewritten by v9.
+The migration can be retried directly when the active database is still a
+valid v8 database with no partial v9 schema objects. If those conditions are
+not met, first preserve a copy of the active database and inspect both its
+schema and the backup; do not restore unless the active database is confirmed
+to need recovery and the backup is confirmed to be the intended v8 recovery
+point.
+
+An explicitly verified restore may be performed as follows:
+
+```python
+from pathlib import Path
+
+backup_path = Path(storage.get_setting("migration.v9.backup_path"))
+storage.restore(backup_path)
+storage.migrate()
+```
+
+`restore()` copies to a temporary database, checks SQLite integrity, and
+replaces the live file only after validation succeeds. Restoring intentionally
+returns the whole database to its v8 snapshot and therefore discards any writes
+made after that snapshot; retain the current database separately before
+restoring if those writes may matter.
+
+## Version 9 to version 10
+
+Version 10 is additive. It creates the analysis observation, evidence, and
+immutable report-snapshot tables and their indexes; existing Phase 1–9 records
+are not rewritten or deleted. Before applying the migration, ARES creates a
+SQLite backup and validates it with `PRAGMA quick_check`. The backup path and
+`migration.v10.status=in_progress` marker are persisted before the schema
+transaction starts.
+
+The v10 DDL and `PRAGMA user_version=10` execute in one `BEGIN IMMEDIATE`
+transaction. If a statement fails, the transaction is rolled back and ARES
+records `migration.v10.status=failed` when possible. A sudden process stop can
+leave the status `in_progress`; SQLite still rolls back the uncommitted schema
+transaction during recovery. ARES never restores a backup automatically.
+
+For a retry, first verify that the active database is a valid v9 database and
+that none of the v10 tables exists; then run `storage.migrate()`. A fresh
+pre-v10 backup will be made and earlier backups retained. If `user_version < 10`
+but one or more v10 tables exist, ARES raises `MigrationRecoveryRequired`
+instead of reusing a potentially partial schema. Preserve a separate copy of
+the current database, inspect its schema, and verify that the recorded backup
+has `PRAGMA quick_check=ok` and `PRAGMA user_version=9`. Restore only if the
+active database has been confirmed to require recovery and the backup is
+confirmed as the intended v9 recovery point:
+
+```python
+from pathlib import Path
+
+backup_path = Path(storage.get_setting("migration.v10.backup_path"))
+storage.restore(backup_path)
+storage.migrate()
+```
+
+`restore()` validates a temporary copy before replacing the active database.
+The restore intentionally returns all data to that v9 snapshot; retain the
+current database separately if it may contain later writes. If the active
+database is a clean v9, prefer retrying the migration rather than restoring.

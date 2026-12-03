@@ -182,6 +182,40 @@ def build_parser() -> argparse.ArgumentParser:
     intel_history.add_argument("--program-id", type=int)
     intel_cves = intel_sub.add_parser("cache", help="List locally cached CVE records")
 
+    analysis = subparsers.add_parser(
+        "analysis", help="Normalize, correlate, and report defensive observations"
+    )
+    analysis_sub = analysis.add_subparsers(dest="analysis_command", required=True)
+    analysis_sub.add_parser("status", help="Show local analysis storage status")
+    analysis_import = analysis_sub.add_parser(
+        "import", help="Import observations from a local JSON file"
+    )
+    analysis_import.add_argument("program_id", type=int)
+    analysis_import.add_argument("--file", type=Path, required=True)
+    analysis_run = analysis_sub.add_parser(
+        "run", help="Analyze stored observations using local sources only"
+    )
+    analysis_run.add_argument("program_id", type=int)
+    analysis_run.add_argument("--asset-importance", type=float, default=1.0)
+    analysis_run.add_argument("--program-factor", type=float, default=1.0)
+    analysis_run.add_argument("--rag-limit", type=int, default=3)
+    analysis_show = analysis_sub.add_parser(
+        "show", help="Show one normalized observation and its evidence"
+    )
+    analysis_show.add_argument("observation_id")
+    analysis_list = analysis_sub.add_parser(
+        "list", help="List observations for a program"
+    )
+    analysis_list.add_argument("program_id", type=int)
+    analysis_list.add_argument("--limit", type=int, default=100)
+    analysis_report = analysis_sub.add_parser(
+        "report", help="Render a saved analysis run"
+    )
+    analysis_report.add_argument("run_id", type=int)
+    analysis_report.add_argument("--format", choices=["json", "markdown"], default="json")
+    analysis_report.add_argument("--output", type=Path)
+    analysis_sub.add_parser("verify", help="Verify analysis data and report integrity")
+
     knowledge = subparsers.add_parser(
         "knowledge", help="Collect and inspect public security knowledge locally"
     )
@@ -245,6 +279,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     knowledge_schedule_run.add_argument("--limit", type=int, default=100)
 
+    rag = subparsers.add_parser(
+        "rag", help="Index and search versioned local knowledge"
+    )
+    rag_sub = rag.add_subparsers(dest="rag_command", required=True)
+    rag_sub.add_parser("status", help="Show local RAG index status")
+    rag_index = rag_sub.add_parser("index", help="Index new or changed documents")
+    rag_index.add_argument("--source")
+    rag_index.add_argument("--document-id", type=int)
+    rag_rebuild = rag_sub.add_parser(
+        "rebuild", help="Rebuild the RAG index from stored knowledge"
+    )
+    rag_rebuild.add_argument("--source")
+    rag_rebuild.add_argument("--document-id", type=int)
+    rag_search = rag_sub.add_parser("search", help="Search indexed passages")
+    _add_rag_search_arguments(rag_search)
+    rag_ask = rag_sub.add_parser("ask", help="Answer with cited local passages")
+    rag_ask.add_argument("question")
+    _add_rag_search_arguments(rag_ask, query_argument=False)
+    rag_ask.add_argument(
+        "--no-generate",
+        action="store_true",
+        help="Return cited source excerpts without asking Ollama to generate",
+    )
+    rag_sub.add_parser("verify", help="Verify indexed passages and embeddings")
+
     programs = subparsers.add_parser("programs", help="Discover and manage programs")
     programs_sub = programs.add_subparsers(dest="programs_command", required=True)
     discover = programs_sub.add_parser("discover", help="Discover from registered feeds")
@@ -293,6 +352,31 @@ def build_parser() -> argparse.ArgumentParser:
     update_config.add_argument("--auto-check", choices=["enable", "disable"])
     update_config.add_argument("--auto-install", choices=["enable", "disable"])
     return parser
+
+
+def _add_rag_search_arguments(
+    parser: argparse.ArgumentParser, *, query_argument: bool = True
+) -> None:
+    if query_argument:
+        parser.add_argument("query")
+    parser.add_argument("--source")
+    parser.add_argument("--document-type")
+    parser.add_argument("--published-after")
+    parser.add_argument("--published-before")
+    parser.add_argument("--minimum-confidence", type=float)
+    parser.add_argument("--product")
+    parser.add_argument("--identifier")
+    parser.add_argument("--cve-id")
+    parser.add_argument("--cwe-id")
+    parser.add_argument("--technique")
+    parser.add_argument("--verification-status")
+    parser.add_argument("--include-unverified", action="store_true")
+    parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument(
+        "--lexical-only",
+        action="store_true",
+        help="Do not request embeddings for semantic retrieval",
+    )
 
 
 def initialize() -> tuple[Settings, Storage, Logger]:
@@ -365,6 +449,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ARES_HOME={settings.home}")
         print(f"ARES_OLLAMA_URL={settings.ollama_url}")
         print(f"ARES_OLLAMA_MODEL={settings.ollama_model}")
+        print(
+            "ARES_OLLAMA_EMBEDDING_MODEL="
+            f"{settings.ollama_embedding_model or ''}"
+        )
         print(
             "ARES_NETWORK_MODE="
             f"{storage.get_setting('network_mode', settings.network_mode.value)}"
@@ -646,6 +734,63 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Vulnerability intelligence operation failed: %s", exc)
             return 1
 
+    if args.command == "analysis":
+        from .analysis import AnalysisService
+
+        service = AnalysisService(storage)
+        try:
+            if args.analysis_command == "status":
+                print(json.dumps(service.status(), indent=2, ensure_ascii=False))
+                return 0
+            if args.analysis_command == "import":
+                result = service.import_file(args.program_id, args.file)
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
+            if args.analysis_command == "run":
+                result = service.run(
+                    args.program_id,
+                    asset_importance=args.asset_importance,
+                    program_factor=args.program_factor,
+                    rag_limit=args.rag_limit,
+                )
+                print(json.dumps(result.report, indent=2, ensure_ascii=False))
+                return 0
+            if args.analysis_command == "show":
+                print(
+                    json.dumps(
+                        service.show(args.observation_id),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.analysis_command == "list":
+                print(
+                    json.dumps(
+                        service.list(args.program_id, limit=args.limit),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.analysis_command == "report":
+                if args.output:
+                    path = service.save_report(
+                        args.run_id, args.format, args.output
+                    )
+                    print(f"Report saved locally: {path}")
+                else:
+                    print(service.report(args.run_id, args.format))
+                return 0
+            if args.analysis_command == "verify":
+                result = service.verify()
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return int(result["invalid"] > 0)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Analysis error: {exc}", file=sys.stderr)
+            logger.error("Analysis operation failed")
+            return 1
+
     if args.command == "knowledge":
         from dataclasses import asdict
 
@@ -755,6 +900,107 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             print(f"Knowledge error: {exc}", file=sys.stderr)
             logger.error("Knowledge operation failed: %s", exc)
+            return 1
+
+    if args.command == "rag":
+        from dataclasses import asdict
+
+        from .rag import (
+            OllamaAnswerGenerator,
+            OllamaEmbeddingProvider,
+            OllamaLocalClient,
+            RagAnswerer,
+            RagIndexer,
+            RagRepository,
+            RagRetriever,
+        )
+
+        repository = RagRepository(storage)
+        ollama_client: OllamaLocalClient | None = None
+        try:
+            if args.rag_command == "status":
+                print(
+                    json.dumps(
+                        {
+                            **repository.index_status(),
+                            "embedding_model_configured": (
+                                settings.ollama_embedding_model
+                            ),
+                            "generation_model_configured": settings.ollama_model,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.rag_command in ("index", "rebuild"):
+                embedding_provider = None
+                if settings.ollama_embedding_model:
+                    ollama_client = OllamaLocalClient(settings.ollama_url)
+                    embedding_provider = OllamaEmbeddingProvider(
+                        ollama_client, settings.ollama_embedding_model
+                    )
+                result = RagIndexer(
+                    repository, embedding_provider=embedding_provider
+                ).index(
+                    source=args.source,
+                    document_id=args.document_id,
+                    rebuild=args.rag_command == "rebuild",
+                )
+                print(json.dumps(asdict(result), indent=2, ensure_ascii=False))
+                return int(result.status != "success")
+            if args.rag_command == "verify":
+                result = repository.verify()
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return int(result["invalid"] > 0)
+
+            search_options = {
+                "source": args.source,
+                "document_type": args.document_type,
+                "published_after": args.published_after,
+                "published_before": args.published_before,
+                "minimum_confidence": args.minimum_confidence,
+                "product": args.product,
+                "identifier": args.identifier,
+                "cve_id": args.cve_id,
+                "cwe_id": args.cwe_id,
+                "technique": args.technique,
+                "verification_status": args.verification_status,
+                "include_unverified": args.include_unverified,
+                "limit": args.limit,
+                "semantic": not args.lexical_only,
+            }
+            embedding_provider = None
+            if not args.lexical_only and settings.ollama_embedding_model:
+                ollama_client = OllamaLocalClient(settings.ollama_url)
+                embedding_provider = OllamaEmbeddingProvider(
+                    ollama_client, settings.ollama_embedding_model
+                )
+            retriever = RagRetriever(
+                repository, embedding_provider=embedding_provider
+            )
+            if args.rag_command == "search":
+                result = retriever.search(args.query, **search_options)
+                print(
+                    json.dumps(asdict(result), indent=2, ensure_ascii=False)
+                )
+                return 0
+            if not args.no_generate:
+                if ollama_client is None:
+                    ollama_client = OllamaLocalClient(settings.ollama_url)
+                generator = OllamaAnswerGenerator(
+                    ollama_client, settings.ollama_model
+                )
+            else:
+                generator = None
+            answer = RagAnswerer(retriever, generator=generator).ask(
+                args.question, **search_options
+            )
+            print(json.dumps(asdict(answer), indent=2, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"RAG error: {exc}", file=sys.stderr)
+            logger.error("RAG operation failed: %s", exc)
             return 1
 
     if args.command == "programs":

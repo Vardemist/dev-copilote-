@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import os
 import json
+import os
 import sqlite3
 import tempfile
 import uuid
@@ -272,6 +272,128 @@ class Storage:
                             f"{status_error}"
                         )
                     raise
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 9:
+                connection.commit()
+                pre_migration = self.backup(self.db_path.parent / "backups")
+                now = datetime.now(timezone.utc).isoformat()
+                for key, value in (
+                    ("migration.v9.backup_path", str(pre_migration)),
+                    ("migration.v9.status", "in_progress"),
+                ):
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now),
+                    )
+                connection.commit()
+
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v9(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                        ("complete", completed_at, "migration.v9.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value = ?, updated_at = ? "
+                            "WHERE key = ?",
+                            ("failed", failed_at, "migration.v9.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v9.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 10:
+                v10_tables = {
+                    "analysis_observations",
+                    "analysis_observation_evidence",
+                    "analysis_run_snapshots",
+                }
+                existing_v10_tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                    if row[0] in v10_tables
+                }
+                if existing_v10_tables:
+                    row = connection.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key='migration.v10.backup_path'"
+                    ).fetchone()
+                    backup_path = row["value"] if row else None
+                    recovery_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        ("migration.v10.status", "recovery_required", recovery_at),
+                    )
+                    connection.commit()
+                    raise MigrationRecoveryRequired(
+                        "Found incomplete v10 schema objects "
+                        f"({', '.join(sorted(existing_v10_tables))}). No automatic "
+                        "restore was performed. Preserve the active database and "
+                        "verify the recorded v9 backup before manual recovery"
+                        + (f": {backup_path}" if backup_path else ".")
+                    )
+
+                connection.commit()
+                pre_migration = self.backup(self.db_path.parent / "backups")
+                now = datetime.now(timezone.utc).isoformat()
+                for key, value in (
+                    ("migration.v10.backup_path", str(pre_migration)),
+                    ("migration.v10.status", "in_progress"),
+                ):
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now),
+                    )
+                connection.commit()
+
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v10(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                        ("complete", completed_at, "migration.v10.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value = ?, updated_at = ? "
+                            "WHERE key = ?",
+                            ("failed", failed_at, "migration.v10.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v10.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -346,7 +468,7 @@ class Storage:
 
 
 class MigrationRecoveryRequired(RuntimeError):
-    """Raised when an incomplete v7 schema requires explicit database recovery."""
+    """Raised when an incomplete migration schema requires explicit recovery."""
 
 
 _V7_TABLES = (
@@ -1158,3 +1280,189 @@ def _migrate_to_v8(connection: sqlite3.Connection) -> None:
             ),
         )
     connection.execute("PRAGMA user_version = 8")
+
+
+def _migrate_to_v9(connection: sqlite3.Connection) -> None:
+    _execute_sql_script(
+        connection,
+        """
+        CREATE TABLE IF NOT EXISTS rag_chunks (
+            id INTEGER PRIMARY KEY,
+            document_id INTEGER NOT NULL,
+            document_version_id INTEGER NOT NULL,
+            document_version INTEGER NOT NULL,
+            chunker_profile TEXT NOT NULL,
+            generation_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            title TEXT,
+            section TEXT,
+            content TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (document_id) REFERENCES knowledge_documents(id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (document_version_id)
+                REFERENCES knowledge_document_versions(id) ON DELETE CASCADE,
+            UNIQUE(document_version_id, chunker_profile, generation_id, chunk_index)
+        );
+        CREATE TABLE IF NOT EXISTS rag_embeddings (
+            id INTEGER PRIMARY KEY,
+            chunk_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            model_digest TEXT NOT NULL,
+            dimensions INTEGER NOT NULL CHECK (dimensions > 0),
+            vector_json TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (chunk_id) REFERENCES rag_chunks(id) ON DELETE CASCADE,
+            UNIQUE(chunk_id, provider, model, model_digest, fingerprint)
+        );
+        CREATE TABLE IF NOT EXISTS rag_index_runs (
+            id INTEGER PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            status TEXT NOT NULL,
+            source_filter TEXT,
+            documents_scanned INTEGER NOT NULL DEFAULT 0,
+            documents_indexed INTEGER NOT NULL DEFAULT 0,
+            documents_unchanged INTEGER NOT NULL DEFAULT 0,
+            chunks_indexed INTEGER NOT NULL DEFAULT 0,
+            embeddings_created INTEGER NOT NULL DEFAULT 0,
+            errors_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_rag_chunks_active_document
+            ON rag_chunks(is_active, document_id);
+        CREATE INDEX IF NOT EXISTS idx_rag_chunks_version
+            ON rag_chunks(
+                document_version_id, chunker_profile, generation_id, chunk_index
+            );
+        CREATE INDEX IF NOT EXISTS idx_rag_embeddings_model
+            ON rag_embeddings(provider, model, model_digest, dimensions);
+        CREATE INDEX IF NOT EXISTS idx_rag_embeddings_fingerprint
+            ON rag_embeddings(fingerprint, model, model_digest);
+        CREATE INDEX IF NOT EXISTS idx_rag_index_runs_started
+            ON rag_index_runs(started_at DESC);
+        """
+    )
+    try:
+        _execute_sql_script(
+            connection,
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+                title, section, content, metadata
+            );
+            CREATE TRIGGER IF NOT EXISTS rag_chunks_fts_insert
+            AFTER INSERT ON rag_chunks BEGIN
+                INSERT INTO rag_chunks_fts(rowid, title, section, content, metadata)
+                VALUES (
+                    new.id, new.title, new.section, new.content, new.metadata_json
+                );
+            END;
+            CREATE TRIGGER IF NOT EXISTS rag_chunks_fts_update
+            AFTER UPDATE ON rag_chunks BEGIN
+                DELETE FROM rag_chunks_fts WHERE rowid = old.id;
+                INSERT INTO rag_chunks_fts(rowid, title, section, content, metadata)
+                VALUES (
+                    new.id, new.title, new.section, new.content, new.metadata_json
+                );
+            END;
+            CREATE TRIGGER IF NOT EXISTS rag_chunks_fts_delete
+            AFTER DELETE ON rag_chunks BEGIN
+                DELETE FROM rag_chunks_fts WHERE rowid = old.id;
+            END;
+            """
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" not in str(exc).lower():
+            raise
+    connection.execute("PRAGMA user_version = 9")
+
+
+def _migrate_to_v10(connection: sqlite3.Connection) -> None:
+    _execute_sql_script(
+        connection,
+        """
+        CREATE TABLE IF NOT EXISTS analysis_observations (
+            observation_id TEXT PRIMARY KEY,
+            program_id INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            category TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT,
+            target TEXT,
+            product TEXT,
+            product_version TEXT,
+            reported_severity TEXT,
+            asset_criticality REAL CHECK (
+                asset_criticality IS NULL
+                OR (asset_criticality >= 0.25 AND asset_criticality <= 2)
+            ),
+            exposure TEXT CHECK (
+                exposure IS NULL OR exposure IN ('public', 'internal', 'unknown')
+            ),
+            cve_ids_json TEXT NOT NULL DEFAULT '[]',
+            cwe_ids_json TEXT NOT NULL DEFAULT '[]',
+            attack_ids_json TEXT NOT NULL DEFAULT '[]',
+            source TEXT NOT NULL,
+            collected_at TEXT,
+            confidence REAL CHECK (
+                confidence IS NULL OR (confidence >= 0 AND confidence <= 1)
+            ),
+            evidence_quality REAL CHECK (
+                evidence_quality IS NULL
+                OR (evidence_quality >= 0 AND evidence_quality <= 1)
+            ),
+            verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED'
+                CHECK (verification_status IN (
+                    'UNVERIFIED', 'POTENTIAL', 'DOCUMENTED',
+                    'NEEDS_REVIEW', 'APPLICABILITY_SUPPORTED', 'CONFIRMED',
+                    'FALSE_POSITIVE'
+                )),
+            references_json TEXT NOT NULL DEFAULT '[]',
+            missing_fields_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(program_id, fingerprint),
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_analysis_observations_program_updated
+            ON analysis_observations(program_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_analysis_observations_target
+            ON analysis_observations(program_id, target);
+        CREATE TABLE IF NOT EXISTS analysis_observation_evidence (
+            id INTEGER PRIMARY KEY,
+            observation_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            source_record_id TEXT,
+            collected_at TEXT,
+            confidence REAL CHECK (
+                confidence IS NULL OR (confidence >= 0 AND confidence <= 1)
+            ),
+            verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+            evidence_json TEXT NOT NULL,
+            evidence_hash TEXT NOT NULL,
+            references_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            UNIQUE(observation_id, source, evidence_hash),
+            FOREIGN KEY (observation_id)
+                REFERENCES analysis_observations(observation_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_analysis_evidence_observation
+            ON analysis_observation_evidence(observation_id, id);
+        CREATE TABLE IF NOT EXISTS analysis_run_snapshots (
+            run_id INTEGER PRIMARY KEY,
+            program_id INTEGER NOT NULL,
+            report_json TEXT NOT NULL,
+            report_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (run_id) REFERENCES intelligence_runs(id) ON DELETE CASCADE,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_analysis_snapshots_program
+            ON analysis_run_snapshots(program_id, created_at DESC);
+        """
+    )
+    connection.execute("PRAGMA user_version = 10")

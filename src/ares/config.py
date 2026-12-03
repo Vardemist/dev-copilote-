@@ -20,6 +20,7 @@ class Settings:
     backup_dir: Path
     ollama_url: str
     ollama_model: str
+    ollama_embedding_model: str | None
     network_mode: NetworkMode
 
 
@@ -51,5 +52,6 @@ def load_settings() -> Settings:
             "ARES_OLLAMA_URL", "http://127.0.0.1:11434"
         ).rstrip("/"),
         ollama_model=os.environ.get("ARES_OLLAMA_MODEL", "qwen2.5:7b"),
+        ollama_embedding_model=os.environ.get("ARES_OLLAMA_EMBEDDING_MODEL"),
         network_mode=network_mode,
     )

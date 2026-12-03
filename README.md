@@ -240,8 +240,49 @@ d'identité et les hashes pour éviter les doublons. Les sources, limites résea
 résultats partiels et étapes de récupération sont documentés dans
 [docs/phase5-knowledge.md](docs/phase5-knowledge.md).
 
-SQLite v7 migration and manual recovery behavior is documented in
+## Phase 5, étape 3 — moteur RAG local
+
+L'index RAG s'appuie sur les documents déjà collectés et versionnés. Il propose
+une recherche lexicale/hybride et des réponses avec citations vérifiées; sans
+Ollama configuré, la recherche lexicale et les extraits cités restent
+disponibles. L'indexation est explicite et ne collecte aucun document.
+
+```text
+ares rag status
+ares rag index [--source SOURCE]
+ares rag search "CVE-2025-12345"
+ares rag ask "Question sur les documents locaux" [--no-generate]
+ares rag verify
+```
+
+Les embeddings Ollama sont facultatifs et nécessitent une configuration
+distincte via `ARES_OLLAMA_EMBEDDING_MODEL`. Voir
+[docs/phase5-rag.md](docs/phase5-rag.md) pour le schéma versionné, les filtres,
+les citations et les garanties de traitement des passages non fiables.
+
+SQLite migrations v7–v10 and manual recovery behavior are documented in
 [docs/sqlite-migration-recovery.md](docs/sqlite-migration-recovery.md).
+
+## Phase 5, étape 4 — analyse et corrélation défensives
+
+Le moteur d'analyse normalise les observations Phase 3 ou importées, préserve
+leurs preuves, les rapproche des avis CVE en cache et des connaissances/RAG
+locaux, puis produit une priorisation expliquée et un rapport traçable.
+L'analyse n'effectue aucune requête réseau ni génération Ollama. Une CVE
+documentée n'est pas une preuve d'applicabilité; une correspondance de
+produit/version étaye une hypothèse sans confirmer l'exploitabilité. Voir
+[docs/phase5-analysis.md](docs/phase5-analysis.md) pour le schéma JSON, les
+statuts, la formule de risque et la récupération de migration v10.
+
+```text
+ares analysis status
+ares analysis import PROGRAM_ID --file observations.json
+ares analysis run PROGRAM_ID
+ares analysis list PROGRAM_ID
+ares analysis show OBSERVATION_ID
+ares analysis report RUN_ID --format markdown
+ares analysis verify
+```
 
 ## ARES update manager
 
