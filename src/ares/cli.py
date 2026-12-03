@@ -128,8 +128,8 @@ def main(argv: list[str] | None = None) -> int:
             return _watch_sync(service, logger, updater)
         update_result = updater.run_on_startup()
         _print_update_result(update_result)
-        if update_result and update_result.available and updater.config()["auto_install"] == "true":
-            print("Automatic installation was enabled; check update history and restart if successful.")
+        if update_result and update_result.status == "installed":
+            return 0
         return int(not _print_sync_results(service.run_on_startup()))
 
     if args.command == "status":
@@ -357,21 +357,16 @@ def _watch_sync(
     print(f"Automatic sync watcher active; interval={interval}h. Press Ctrl+C to stop.")
     try:
         if updater is not None:
+            update_result = None
             try:
                 update_result = updater.run_on_startup()
                 _print_update_result(update_result)
-                if (
-                    update_result
-                    and update_result.available
-                    and updater.config()["auto_install"] == "true"
-                ):
-                    print(
-                        "Automatic installation was enabled; check update history "
-                        "and restart if successful."
-                    )
             except (OSError, ValueError, UpdateError, subprocess.SubprocessError) as exc:
                 logger.error("Startup update check failed: %s", exc)
                 print(f"Startup update check failed: {exc}", file=sys.stderr)
+            if update_result is not None and update_result.status == "installed":
+                print("Restart ARES to complete the update.")
+                return 0
         try:
             _print_sync_results(service.run_on_startup())
         except SyncAlreadyRunning:
@@ -385,14 +380,9 @@ def _watch_sync(
                     update_result = updater.run_if_due()
                     if update_result is not None:
                         _print_update_result(update_result)
-                        if (
-                            update_result.available
-                            and updater.config()["auto_install"] == "true"
-                        ):
-                            print(
-                                "Automatic installation was enabled; check update "
-                                "history and restart if successful."
-                            )
+                        if update_result.status == "installed":
+                            print("Restart ARES to complete the update.")
+                            return 0
                 except (OSError, ValueError, UpdateError, subprocess.SubprocessError) as exc:
                     logger.error("Scheduled update check failed: %s", exc)
                     print(f"Scheduled update check failed: {exc}", file=sys.stderr)
@@ -423,7 +413,7 @@ def _print_update_result(result: object | None) -> None:
     if message:
         print(message)
     changelog = getattr(result, "changelog", None)
-    if status == "available" and changelog:
+    if status in {"available", "installed"} and changelog:
         print("Release notes:")
         print(changelog)
     component_updates = getattr(result, "component_updates", None)

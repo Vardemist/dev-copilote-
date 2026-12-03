@@ -158,7 +158,9 @@ There is no fallback to unsigned files or unverified sources.
 Installation requires an explicitly staged, attested update and a database
 backup. `ares update install` asks for confirmation unless `--yes` is supplied.
 Automatic installation can only be enabled explicitly; it follows the same
-verification and backup checks. Previous-version rollback is available only if
+verification and backup checks. When an automatic installation succeeds, ARES
+exits with a restart notice so the new code is not used by the old process.
+Previous-version rollback is available only if
 the currently installed version also has a compatible signed wheel in an
 official GitHub Release. Rollback preserves current database data; the
 pre-install database backup is retained for manual recovery and is not restored

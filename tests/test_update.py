@@ -280,6 +280,9 @@ def test_install_requires_confirmation_and_signed_rollback_source(
         ),
     )
     monkeypatch.setattr(manager, "_verify_attestation", lambda *_args: None)
+    monkeypatch.setattr(
+        "ares.update.importlib.metadata.version", lambda _name: "0.1.1"
+    )
 
     def no_rollback(_version):
         raise UpdateError("No official rollback release exists for installed ARES 0.1.0")
@@ -318,6 +321,9 @@ def test_install_backups_database_before_replacing_verified_package(
         ),
     )
     monkeypatch.setattr(manager, "_verify_attestation", lambda *_args: None)
+    monkeypatch.setattr(
+        "ares.update.importlib.metadata.version", lambda _name: "0.1.1"
+    )
     monkeypatch.setattr(
         manager,
         "_download_version_wheel",
@@ -360,6 +366,9 @@ def test_rollback_restores_previous_attested_wheel_and_keeps_database_backup(
             returncode=0, stdout="rolled back", stderr=""
         ),
     )
+    monkeypatch.setattr(
+        "ares.update.importlib.metadata.version", lambda _name: "0.1.0"
+    )
 
     assert manager.rollback(confirmed=True) == "0.1.0"
 
@@ -387,12 +396,31 @@ def test_update_config_and_automatic_check_schedule(tmp_path: Path, monkeypatch)
     assert manager.run_if_due() is None
 
 
+def test_update_download_lock_prevents_concurrent_operations(tmp_path: Path):
+    manager = _manager(tmp_path)
+    owner = manager._acquire_operation()
+
+    with pytest.raises(UpdateError, match="already in progress"):
+        manager._acquire_operation()
+
+    manager._release_operation(owner)
+    owner = manager._acquire_operation()
+    manager._release_operation(owner)
+
+
 def test_startup_auto_install_requires_explicit_config_and_verification(
     tmp_path: Path, monkeypatch
 ):
     manager = _manager(tmp_path)
     manager.set_config(auto_install=False)
-    monkeypatch.setattr(manager, "check", lambda: SimpleNamespace(available=True))
+    available = UpdateCheck(
+        "available",
+        "0.1.0",
+        "0.1.1",
+        "https://github.com/lefev-tho-sudo/Ares/releases/tag/v0.1.1",
+        "Release notes",
+    )
+    monkeypatch.setattr(manager, "check", lambda: available)
     actions = []
     monkeypatch.setattr(manager, "download", lambda: actions.append("download"))
     monkeypatch.setattr(
@@ -403,8 +431,9 @@ def test_startup_auto_install_requires_explicit_config_and_verification(
     assert actions == []
 
     manager.set_config(auto_install=True)
-    manager.run_on_startup()
+    result = manager.run_on_startup()
     assert actions == ["download", ("install", True)]
+    assert result is not None and result.status == "installed"
 
 
 def test_update_cli_config_and_check_commands(tmp_path: Path, monkeypatch, capsys):

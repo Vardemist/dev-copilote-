@@ -13,18 +13,23 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 import uuid
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from packaging.tags import sys_tags
-from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.utils import (
+    InvalidWheelFilename,
+    canonicalize_name,
+    parse_wheel_filename,
+)
 from packaging.version import InvalidVersion, Version
 
 from . import __version__
+from .config import load_settings
 from .storage import Storage
 
 
@@ -138,6 +143,15 @@ class UpdateManager:
             try:
                 self.download()
                 self.install(confirmed=True)
+                return UpdateCheck(
+                    "installed",
+                    result.current_version,
+                    result.latest_version,
+                    result.release_url,
+                    result.changelog,
+                    "Verified update installed; restart ARES to load the new version.",
+                    result.component_updates,
+                )
             except (OSError, UpdateError, subprocess.SubprocessError) as exc:
                 self._record(
                     "auto_install",
@@ -145,6 +159,15 @@ class UpdateManager:
                     target_version=result.latest_version,
                     release_url=result.release_url,
                     error=str(exc)[:2_000],
+                )
+                return UpdateCheck(
+                    result.status,
+                    result.current_version,
+                    result.latest_version,
+                    result.release_url,
+                    result.changelog,
+                    f"Update found, but automatic installation failed: {exc}",
+                    result.component_updates,
                 )
         return result
 
@@ -168,6 +191,15 @@ class UpdateManager:
             try:
                 self.download()
                 self.install(confirmed=True)
+                return UpdateCheck(
+                    "installed",
+                    result.current_version,
+                    result.latest_version,
+                    result.release_url,
+                    result.changelog,
+                    "Verified update installed; restart ARES to load the new version.",
+                    result.component_updates,
+                )
             except (OSError, UpdateError, subprocess.SubprocessError) as exc:
                 self._record(
                     "auto_install",
@@ -175,6 +207,15 @@ class UpdateManager:
                     target_version=result.latest_version,
                     release_url=result.release_url,
                     error=str(exc)[:2_000],
+                )
+                return UpdateCheck(
+                    result.status,
+                    result.current_version,
+                    result.latest_version,
+                    result.release_url,
+                    result.changelog,
+                    f"Update found, but automatic installation failed: {exc}",
+                    result.component_updates,
                 )
         return result
 
@@ -256,7 +297,9 @@ class UpdateManager:
             previous_wheel, previous_tag = self._download_version_wheel(
                 self.current_version
             )
-            backup = self.storage.backup(self.cache_dir / "backups")
+            backup = self.storage.backup(
+                self.cache_dir / "backups" / uuid.uuid4().hex
+            )
             self._save_state("rollback_wheel", str(previous_wheel.resolve()))
             self._save_state("rollback_version", self.current_version)
             self._save_state("rollback_tag", previous_tag)
@@ -283,6 +326,12 @@ class UpdateManager:
                     "pip installation failed: "
                     + (completed.stderr or completed.stdout)[-2_000:]
                 )
+            installed_version = Version(importlib.metadata.version("ares"))
+            if installed_version != Version(info["version"]):
+                raise UpdateError(
+                    f"Installation reported success but ARES {installed_version} "
+                    f"is installed instead of {info['version']}"
+                )
             self._record(
                 "install",
                 "installed",
@@ -294,6 +343,7 @@ class UpdateManager:
                 digest=digest,
                 backup_path=str(backup),
             )
+            self._save_state("staged_update", "")
             return info["version"]
         except (OSError, ValueError, KeyError, json.JSONDecodeError, UpdateError,
                 subprocess.SubprocessError) as exc:
@@ -330,7 +380,9 @@ class UpdateManager:
                 raise UpdateError("The previous verified package is missing")
             self._validate_wheel(path, version)
             self._verify_attestation(path, tag)
-            backup = self.storage.backup(self.cache_dir / "backups")
+            backup = self.storage.backup(
+                self.cache_dir / "backups" / uuid.uuid4().hex
+            )
             completed = subprocess.run(
                 [
                     sys.executable,
@@ -351,6 +403,12 @@ class UpdateManager:
                 raise UpdateError(
                     "Rollback installation failed: "
                     + (completed.stderr or completed.stdout)[-2_000:]
+                )
+            installed_version = Version(importlib.metadata.version("ares"))
+            if installed_version != Version(version):
+                raise UpdateError(
+                    f"Rollback reported success but ARES {installed_version} "
+                    f"is installed instead of {version}"
                 )
             self._record(
                 "rollback",
@@ -465,6 +523,7 @@ class UpdateManager:
             update_summary = json.loads(component_updates) if component_updates else {}
         except json.JSONDecodeError:
             update_summary = {}
+        qwen_model = load_settings().ollama_model
         return {
             "ares": self.current_version,
             "internal_modules_and_connectors": f"bundled with ARES {self.current_version}",
@@ -475,7 +534,10 @@ class UpdateManager:
                 update_summary, ensure_ascii=False, sort_keys=True
             ),
             "database_schema": str(_schema_version(self.storage)),
-            "qwen_model": "local model is not automatically changed",
+            "qwen_model": (
+                f"{qwen_model}; local model is not automatically changed or "
+                "checked against remote tags"
+            ),
         }
 
     def _check_component_updates(self) -> dict[str, str]:
@@ -559,13 +621,16 @@ class UpdateManager:
         url = payload.get("html_url")
         if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9][A-Za-z0-9.+!-]*", tag):
             raise UpdateError("Release has an unsupported version tag")
+        parsed_release_url = urllib.parse.urlsplit(url) if isinstance(url, str) else None
         if (
-            not isinstance(url, str)
-            or urllib.parse.urlsplit(url).scheme != "https"
-            or urllib.parse.urlsplit(url).hostname != "github.com"
-            or not urllib.parse.urlsplit(url).path.startswith(
-                f"/{GITHUB_REPOSITORY}/releases/tag/"
-            )
+            parsed_release_url is None
+            or parsed_release_url.scheme != "https"
+            or parsed_release_url.hostname != "github.com"
+            or parsed_release_url.username is not None
+            or parsed_release_url.password is not None
+            or parsed_release_url.port not in (None, 443)
+            or parsed_release_url.path
+            != f"/{GITHUB_REPOSITORY}/releases/tag/{tag}"
         ):
             raise UpdateError("Release URL is not the official ARES GitHub release")
         try:
@@ -598,6 +663,12 @@ class UpdateManager:
             if (
                 parsed_url.scheme != "https"
                 or parsed_url.hostname != "github.com"
+                or parsed_url.username is not None
+                or parsed_url.password is not None
+                or parsed_url.port not in (None, 443)
+                or not parsed_url.path.startswith(
+                    f"/{GITHUB_REPOSITORY}/releases/download/"
+                )
                 or PurePosixPath(name).name != name
                 or PureWindowsPath(name).name != name
                 or ".." in PurePosixPath(name).parts
@@ -695,8 +766,13 @@ class UpdateManager:
                 return self._download_asset(asset, partial)
             raise
         with response:
-            final_host = urllib.parse.urlsplit(response.geturl()).hostname
-            if final_host not in _ALLOWED_DOWNLOAD_HOSTS:
+            final_url = urllib.parse.urlsplit(response.geturl())
+            if (
+                final_url.hostname not in _ALLOWED_DOWNLOAD_HOSTS
+                or final_url.username is not None
+                or final_url.password is not None
+                or final_url.port not in (None, 443)
+            ):
                 raise UpdateError("Download redirected outside GitHub's release hosts")
             status = getattr(response, "status", 200)
             append = bool(offset and status == 206)
@@ -852,7 +928,13 @@ class UpdateManager:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                if urllib.parse.urlsplit(response.geturl()).hostname != "api.github.com":
+                api_url = urllib.parse.urlsplit(response.geturl())
+                if (
+                    api_url.hostname != "api.github.com"
+                    or api_url.username is not None
+                    or api_url.password is not None
+                    or api_url.port not in (None, 443)
+                ):
                     raise UpdateError("GitHub API redirected outside api.github.com")
                 raw = response.read(2 * 1024 * 1024 + 1)
         except urllib.error.HTTPError as exc:
@@ -879,7 +961,13 @@ class UpdateManager:
             },
         )
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            if urllib.parse.urlsplit(response.geturl()).hostname != "pypi.org":
+            pypi_url = urllib.parse.urlsplit(response.geturl())
+            if (
+                pypi_url.hostname != "pypi.org"
+                or pypi_url.username is not None
+                or pypi_url.password is not None
+                or pypi_url.port not in (None, 443)
+            ):
                 raise UpdateError("PyPI metadata redirected outside pypi.org")
             raw = response.read(2 * 1024 * 1024 + 1)
         if len(raw) > 2 * 1024 * 1024:
@@ -994,9 +1082,3 @@ def platform_python_version() -> str:
 def _schema_version(storage: Storage) -> int:
     with storage.connect() as connection:
         return int(connection.execute("PRAGMA user_version").fetchone()[0])
-
-
-try:
-    from packaging.utils import InvalidWheelFilename
-except ImportError as exc:
-    raise RuntimeError("The packaging dependency is required for secure updates") from exc
