@@ -126,6 +126,66 @@ Official documentation reviewed:
 - [Bugcrowd API authentication and usage](https://docs.bugcrowd.com/api/getting-started/)
 - [Intigriti researcher program directory](https://www.intigriti.com/researchers/bug-bounty-programs)
 
+## Phase 3 — Authorized reconnaissance and analysis
+
+Phase 3 adds a fail-closed authorization manager, scoped asset inventory, limited
+reconnaissance, local security analysis, evidence storage, risk scoring, and
+JSON/Markdown/HTML reports. The SQLite schema migrates to version 5 without
+discarding earlier records.
+
+An imported program or scope rule is **not** proof of permission. Review the
+current official policy yourself and record that review before ARES will act on
+any target:
+
+```text
+ares scope rules PROGRAM_ID
+ares scope authorize PROGRAM_ID --confirm-policy-review --note "Policy reviewed on YYYY-MM-DD"
+```
+
+Private programs additionally require `--invitation-verified`. Active probes
+additionally require `--allow-active` when recording the program approval and
+`--confirm-active` for each command. These are explicit user attestations; ARES
+cannot independently prove that a policy or invitation is valid. Any imported
+scope/policy change invalidates the approval fingerprint until the policy is
+reviewed and approved again. Exclusions always take priority. Exact host rules
+match only that host; `*.example.org` matches subdomains, not the apex.
+
+```text
+ares scope check PROGRAM_ID https://app.example.org
+ares scope check PROGRAM_ID https://app.example.org --active --confirm-active
+ares assets discover PROGRAM_ID
+ares assets discover PROGRAM_ID --skip-dns --skip-certificates
+ares assets list PROGRAM_ID
+ares recon headers PROGRAM_ID https://app.example.org/ --confirm-active
+ares recon tls PROGRAM_ID https://app.example.org --confirm-active
+ares analyze PROGRAM_ID [--impact-factor FACTOR] [--program-factor FACTOR]
+ares report PROGRAM_ID --format json
+ares report PROGRAM_ID --format markdown --output report.md
+ares report PROGRAM_ID --format html --output report.html
+```
+
+Asset discovery performs only scoped system-resolver lookups and public
+Certificate Transparency queries (crt.sh); returned names are filtered through
+the same authorization rules. DNS answers outside an explicit IP scope are
+retained only as out-of-scope inventory and cannot be probed. HTTP inspection is
+one `HEAD` request with an allowlist of response headers; it does not follow
+redirects, read response bodies, or accept query strings. TLS inspection is one
+certificate-validating handshake. Active probes are limited to globally
+routable addresses and rate-limited to one request per target/port every
+10 seconds. `ares network set offline` disables phase-three active checks and
+passive network discovery. No crawling, port scanning, exploit checks,
+authentication, file retrieval, data extraction, or destructive testing is
+implemented.
+
+Analysis reports possible misconfigurations and observations, not confirmed
+vulnerabilities. It stores only selected header/TLS metadata, not response
+bodies or cookies. Evidence is local, fingerprint-deduplicated, timestamped,
+and linked to a program and asset. Risk scores are estimates from severity,
+confidence, exposure, impact, and an explicit program factor; the report records
+the rationale. Reports are local outputs only and are never submitted
+automatically. See [docs/phase3.md](docs/phase3.md) for the module layout,
+limitations, and safe offline test instructions.
+
 ## ARES update manager
 
 ARES checks the official repository's stable GitHub Releases on `ares start`

@@ -15,6 +15,11 @@ from .config import Settings, load_settings
 from .discovery import DiscoveryService
 from .discovery.service import SyncAlreadyRunning, SyncResult
 from .logging import configure_logging
+from .phase3.analyzer import SecurityAnalyzer
+from .phase3.assets import AssetDiscovery
+from .phase3.recon import HTTPObservation, ReconEngine, TLSObservation
+from .phase3.reports import ReportGenerator, REPORT_FORMATS
+from .phase3.scope import ScopeError, ScopeManager
 from .storage import Storage
 from .update import UpdateError, UpdateManager
 
@@ -51,6 +56,84 @@ def build_parser() -> argparse.ArgumentParser:
     config = subparsers.add_parser("config", help="Manage configuration")
     config_sub = config.add_subparsers(dest="config_command", required=True)
     config_sub.add_parser("show", help="Show non-secret configuration")
+
+    scope = subparsers.add_parser("scope", help="Review and enforce program scope")
+    scope_sub = scope.add_subparsers(dest="scope_command", required=True)
+    scope_rules = scope_sub.add_parser("rules", help="List a program's scope rules")
+    scope_rules.add_argument("program_id", type=int)
+    scope_authorize = scope_sub.add_parser(
+        "authorize", help="Record a human-reviewed program authorization"
+    )
+    scope_authorize.add_argument("program_id", type=int)
+    scope_authorize.add_argument(
+        "--confirm-policy-review",
+        action="store_true",
+        help="Confirm that the official policy was reviewed",
+    )
+    scope_authorize.add_argument(
+        "--allow-active",
+        action="store_true",
+        help="Attest that the policy permits the limited active checks ARES provides",
+    )
+    scope_authorize.add_argument(
+        "--invitation-verified",
+        action="store_true",
+        help="Confirm a valid invitation for a private program",
+    )
+    scope_authorize.add_argument("--note", required=True)
+    scope_check = scope_sub.add_parser("check", help="Check one target against scope")
+    scope_check.add_argument("program_id", type=int)
+    scope_check.add_argument("target")
+    scope_check.add_argument("--active", action="store_true")
+    scope_check.add_argument("--confirm-active", action="store_true")
+
+    assets = subparsers.add_parser("assets", help="Inventory authorized assets")
+    assets_sub = assets.add_subparsers(dest="assets_command", required=True)
+    assets_discover = assets_sub.add_parser(
+        "discover", help="Collect scoped DNS and certificate-transparency metadata"
+    )
+    assets_discover.add_argument("program_id", type=int)
+    assets_discover.add_argument("--skip-dns", action="store_true")
+    assets_discover.add_argument("--skip-certificates", action="store_true")
+    assets_list = assets_sub.add_parser("list", help="List stored program assets")
+    assets_list.add_argument("program_id", type=int)
+
+    recon = subparsers.add_parser("recon", help="Run a controlled reconnaissance check")
+    recon_sub = recon.add_subparsers(dest="recon_command", required=True)
+    recon_headers = recon_sub.add_parser(
+        "headers", help="Collect allowlisted headers with one authorized HEAD request"
+    )
+    recon_headers.add_argument("program_id", type=int)
+    recon_headers.add_argument("url")
+    recon_headers.add_argument("--confirm-active", action="store_true")
+    recon_tls = recon_sub.add_parser(
+        "tls", help="Inspect TLS protocol and certificate expiry with one handshake"
+    )
+    recon_tls.add_argument("program_id", type=int)
+    recon_tls.add_argument("url")
+    recon_tls.add_argument("--confirm-active", action="store_true")
+
+    analyze = subparsers.add_parser(
+        "analyze", help="Analyze locally stored reconnaissance observations"
+    )
+    analyze.add_argument("program_id", type=int)
+    analyze.add_argument(
+        "--program-factor",
+        type=float,
+        default=1.0,
+        help="Policy-specific impact adjustment between 0.25 and 2.0",
+    )
+    analyze.add_argument(
+        "--impact-factor",
+        type=float,
+        default=1.0,
+        help="Human-assessed impact adjustment between 0.25 and 2.0",
+    )
+
+    report = subparsers.add_parser("report", help="Render local security findings")
+    report.add_argument("program_id", type=int)
+    report.add_argument("--format", choices=sorted(REPORT_FORMATS), default="json")
+    report.add_argument("--output", type=Path)
 
     programs = subparsers.add_parser("programs", help="Discover and manage programs")
     programs_sub = programs.add_subparsers(dest="programs_command", required=True)
@@ -177,6 +260,200 @@ def main(argv: list[str] | None = None) -> int:
             f"{storage.get_setting('network_mode', settings.network_mode.value)}"
         )
         return 0
+
+    if args.command == "scope":
+        scope_service = ScopeManager(storage)
+        try:
+            if args.scope_command == "rules":
+                approval = scope_service.approval(args.program_id)
+                print(
+                    json.dumps(
+                        {
+                            "program_id": args.program_id,
+                            "approved": bool(approval),
+                            "approval": dict(approval) if approval else None,
+                            "rules": [
+                                dict(row) for row in scope_service.rules(args.program_id)
+                            ],
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.scope_command == "authorize":
+                fingerprint = scope_service.authorize_program(
+                    args.program_id,
+                    policy_reviewed=args.confirm_policy_review,
+                    note=args.note,
+                    active_allowed=args.allow_active,
+                    invitation_verified=args.invitation_verified,
+                )
+                print(f"Program authorization recorded; scope fingerprint={fingerprint}")
+                print("Scope changes invalidate this approval and require review again.")
+                return 0
+            decision = scope_service.check(
+                args.program_id,
+                args.target,
+                active=args.active,
+                human_approved=args.confirm_active,
+            )
+            print(f"{'AUTHORIZED' if decision.allowed else 'DENIED'}: {decision.reason}")
+            return int(not decision.allowed)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Scope error: {exc}", file=sys.stderr)
+            logger.error("Scope operation failed: %s", exc)
+            return 1
+
+    if args.command == "assets":
+        assets_service = AssetDiscovery(storage)
+        try:
+            if args.assets_command == "list":
+                records = assets_service.list_assets(args.program_id)
+                print(json.dumps(records, indent=2, ensure_ascii=False))
+                return 0
+            result = assets_service.discover(
+                args.program_id,
+                include_dns=not args.skip_dns,
+                include_certificates=not args.skip_certificates,
+            )
+            print(
+                json.dumps(
+                    {
+                        "program_id": result.program_id,
+                        "assets": list(result.discovered),
+                        "issues": [issue.__dict__ for issue in result.issues],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return int(bool(result.issues))
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Asset discovery error: {exc}", file=sys.stderr)
+            logger.error("Asset discovery failed: %s", exc)
+            return 1
+
+    if args.command == "recon":
+        engine = ReconEngine(ScopeManager(storage))
+        try:
+            if args.recon_command == "headers":
+                observation = engine.headers(
+                    args.program_id,
+                    args.url,
+                    confirm_active=args.confirm_active,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "observation": "stored",
+                            "type": "http",
+                            "asset": observation.asset,
+                            "method": observation.method,
+                            "status_code": observation.status_code,
+                            "headers": observation.headers,
+                            "technologies": observation.technologies,
+                            "observed_at": observation.observed_at,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            observation = engine.tls(
+                args.program_id,
+                args.url,
+                confirm_active=args.confirm_active,
+            )
+            print(
+                json.dumps(
+                    {
+                        "observation": "stored",
+                        "type": "tls",
+                        "asset": observation.asset,
+                        "negotiated_version": observation.negotiated_version,
+                        "certificate_expires_at": observation.certificate_expires_at,
+                        "verified": observation.verified,
+                        "observed_at": observation.observed_at,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Recon error: {exc}", file=sys.stderr)
+            logger.error("Reconnaissance failed: %s", exc)
+            return 1
+
+    if args.command == "analyze":
+        engine = ReconEngine(ScopeManager(storage))
+        analyzer = SecurityAnalyzer(storage)
+        try:
+            observations = engine.observations(args.program_id)
+            if not observations:
+                print("No stored observations found for this program", file=sys.stderr)
+                return 1
+            count = 0
+            for row in observations:
+                data = row["data"]
+                if row["observation_type"] == "http":
+                    observation = HTTPObservation(
+                        program_id=args.program_id,
+                        asset=str(row["asset"]),
+                        status_code=int(data["status_code"]),
+                        headers=dict(data["headers"]),
+                        technologies=tuple(data.get("technologies", [])),
+                        observed_at=str(row["observed_at"]),
+                        method=str(data.get("method", "HEAD")),
+                        source=str(row["source"]),
+                    )
+                    result = analyzer.analyze_http(
+                        observation,
+                        program_factor=args.program_factor,
+                        impact_factor=args.impact_factor,
+                    )
+                elif row["observation_type"] == "tls":
+                    observation = TLSObservation(
+                        program_id=args.program_id,
+                        asset=str(row["asset"]),
+                        negotiated_version=str(data["negotiated_version"]),
+                        certificate_expires_at=str(data["certificate_expires_at"]),
+                        observed_at=str(row["observed_at"]),
+                        verified=bool(data.get("verified", True)),
+                        source=str(row["source"]),
+                    )
+                    result = analyzer.analyze_tls(
+                        observation,
+                        program_factor=args.program_factor,
+                        impact_factor=args.impact_factor,
+                    )
+                else:
+                    logger.warning(
+                        "Ignoring unsupported observation type %s", row["observation_type"]
+                    )
+                    continue
+                count += len(result.findings)
+            print(f"Analysis complete; {count} potential finding(s) recorded")
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError, TypeError) as exc:
+            print(f"Analysis error: {exc}", file=sys.stderr)
+            logger.error("Security analysis failed: %s", exc)
+            return 1
+
+    if args.command == "report":
+        generator = ReportGenerator(storage)
+        try:
+            if args.output:
+                path = generator.save(args.program_id, args.format, args.output)
+                print(f"Report saved locally: {path}")
+            else:
+                print(generator.render(args.program_id, args.format))
+            return 0
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"Report error: {exc}", file=sys.stderr)
+            logger.error("Report generation failed: %s", exc)
+            return 1
 
     if args.command == "programs":
         service = DiscoveryService(storage)

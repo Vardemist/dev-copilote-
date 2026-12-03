@@ -149,6 +149,9 @@ class Storage:
                 version = 3
             if version < 4:
                 _migrate_to_v4(connection)
+                version = 4
+            if version < 5:
+                _migrate_to_v5(connection)
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -323,3 +326,119 @@ def _migrate_to_v4(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute("PRAGMA user_version = 4")
+
+
+def _migrate_to_v5(connection: sqlite3.Connection) -> None:
+    asset_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(assets)")
+    }
+    for column, declaration in {
+        "confidence": "REAL NOT NULL DEFAULT 1.0",
+        "provenance": "TEXT",
+        "first_seen_at": "TEXT",
+        "last_seen_at": "TEXT",
+        "metadata_json": "TEXT",
+        "asset_state": "TEXT NOT NULL DEFAULT 'active'",
+    }.items():
+        if column not in asset_columns:
+            connection.execute(
+                f"ALTER TABLE assets ADD COLUMN {column} {declaration}"
+            )
+    connection.execute(
+        "UPDATE assets SET first_seen_at=created_at "
+        "WHERE first_seen_at IS NULL"
+    )
+    connection.execute(
+        "UPDATE assets SET last_seen_at=created_at WHERE last_seen_at IS NULL"
+    )
+
+    finding_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(findings)")
+    }
+    for column, declaration in {
+        "finding_key": "TEXT",
+        "asset_id": "INTEGER REFERENCES assets(id) ON DELETE SET NULL",
+        "category": "TEXT",
+        "description": "TEXT",
+        "detection_method": "TEXT",
+        "confidence": "REAL",
+        "recommendation": "TEXT",
+        "risk_score": "REAL",
+        "risk_level": "TEXT",
+        "risk_rationale": "TEXT",
+    }.items():
+        if column not in finding_columns:
+            connection.execute(
+                f"ALTER TABLE findings ADD COLUMN {column} {declaration}"
+            )
+
+    evidence_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(evidence)")
+    }
+    for column, declaration in {
+        "program_id": "INTEGER REFERENCES programs(id) ON DELETE SET NULL",
+        "asset_id": "INTEGER REFERENCES assets(id) ON DELETE SET NULL",
+        "source": "TEXT",
+        "observed_at": "TEXT",
+        "fingerprint": "TEXT",
+    }.items():
+        if column not in evidence_columns:
+            connection.execute(
+                f"ALTER TABLE evidence ADD COLUMN {column} {declaration}"
+            )
+    connection.executescript(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_finding_key
+            ON findings(finding_key) WHERE finding_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_findings_program_asset
+            ON findings(program_id, asset_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_fingerprint
+            ON evidence(finding_id, fingerprint) WHERE fingerprint IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_assets_program_asset
+            ON assets(program_id, asset);
+        CREATE TABLE IF NOT EXISTS program_authorizations (
+            program_id INTEGER PRIMARY KEY,
+            scope_fingerprint TEXT NOT NULL,
+            approved_at TEXT NOT NULL,
+            approved_by TEXT NOT NULL,
+            policy_reviewed INTEGER NOT NULL,
+            active_allowed INTEGER NOT NULL DEFAULT 0,
+            invitation_verified INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS asset_history (
+            id INTEGER PRIMARY KEY,
+            asset_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            provenance TEXT NOT NULL,
+            details_json TEXT NOT NULL,
+            FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_history_asset_observed
+            ON asset_history(asset_id, observed_at);
+        CREATE TABLE IF NOT EXISTS recon_observations (
+            id INTEGER PRIMARY KEY,
+            program_id INTEGER NOT NULL,
+            asset_id INTEGER NOT NULL,
+            observation_type TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            data_json TEXT NOT NULL,
+            fingerprint TEXT NOT NULL UNIQUE,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE,
+            FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_recon_observations_program_asset
+            ON recon_observations(program_id, asset_id, observed_at);
+        CREATE TABLE IF NOT EXISTS active_probe_rate_limits (
+            program_id INTEGER NOT NULL,
+            target_key TEXT NOT NULL,
+            last_started_at TEXT NOT NULL,
+            PRIMARY KEY(program_id, target_key),
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE
+        );
+        """
+    )
+    connection.execute("PRAGMA user_version = 5")

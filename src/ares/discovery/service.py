@@ -473,17 +473,38 @@ def _upsert_program(
         )
 
     if program.in_scope is not None:
-        connection.execute("DELETE FROM assets WHERE program_id=?", (program_id,))
         connection.execute(
             "DELETE FROM scopes WHERE program_id=? AND rule_type='included'",
             (program_id,),
         )
+        declared = connection.execute(
+            "SELECT id, asset FROM assets WHERE program_id=? AND asset_type='declared' "
+            "ORDER BY id",
+            (program_id,),
+        ).fetchall()
+        desired_assets = set(program.in_scope)
+        retained: set[str] = set()
+        for row in declared:
+            if row["asset"] not in desired_assets or row["asset"] in retained:
+                connection.execute("DELETE FROM assets WHERE id=?", (row["id"],))
+            else:
+                retained.add(row["asset"])
         for asset in program.in_scope:
-            connection.execute(
-                "INSERT INTO assets(program_id, asset, asset_type, in_scope, created_at) "
-                "VALUES (?, ?, 'declared', 1, ?)",
-                (program_id, asset, fetched_at),
-            )
+            if asset not in retained:
+                connection.execute(
+                    "INSERT INTO assets("
+                    "program_id, asset, asset_type, in_scope, created_at, confidence, "
+                    "provenance, first_seen_at, last_seen_at"
+                    ") VALUES (?, ?, 'declared', 1, ?, 1.0, ?, ?, ?)",
+                    (
+                        program_id,
+                        asset,
+                        fetched_at,
+                        source_uri,
+                        fetched_at,
+                        fetched_at,
+                    ),
+                )
             connection.execute(
                 "INSERT INTO scopes(program_id, rule, rule_type, allowed, source, created_at) "
                 "VALUES (?, ?, 'included', 1, ?, ?)",
