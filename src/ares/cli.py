@@ -20,6 +20,8 @@ from .phase3.assets import AssetDiscovery
 from .phase3.recon import HTTPObservation, ReconEngine, TLSObservation
 from .phase3.reports import ReportGenerator, REPORT_FORMATS
 from .phase3.scope import ScopeError, ScopeManager
+from .phase4.models import AnalysisStatus
+from .phase4.service import IntelligenceService
 from .storage import Storage
 from .update import UpdateError, UpdateManager
 
@@ -134,6 +136,51 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("program_id", type=int)
     report.add_argument("--format", choices=sorted(REPORT_FORMATS), default="json")
     report.add_argument("--output", type=Path)
+
+    intel = subparsers.add_parser(
+        "intel", help="Search public vulnerability intelligence and correlate locally"
+    )
+    intel_sub = intel.add_subparsers(dest="intel_command", required=True)
+    intel_cve = intel_sub.add_parser("cve", help="Fetch one CVE from NVD/CVE.org and CISA KEV")
+    intel_cve.add_argument("cve_id")
+    intel_search = intel_sub.add_parser("search", help="Search NVD by product or keyword")
+    intel_search.add_argument("keyword")
+    intel_search.add_argument("--limit", type=int, default=20)
+    intel_analyze = intel_sub.add_parser(
+        "analyze", help="Correlate cached advisories with stored scoped observations"
+    )
+    intel_analyze.add_argument("program_id", type=int)
+    intel_analyze.add_argument(
+        "--asset-importance",
+        type=float,
+        default=1.0,
+        help="Human-assessed asset importance factor, from 0.25 to 2.0",
+    )
+    intel_analyze.add_argument(
+        "--program-factor",
+        type=float,
+        default=1.0,
+        help="Human-assessed program-context factor, from 0.25 to 2.0",
+    )
+    intel_matches = intel_sub.add_parser(
+        "matches", help="List stored intelligence matches for a program"
+    )
+    intel_matches.add_argument("program_id", type=int)
+    intel_review = intel_sub.add_parser(
+        "review", help="Record a human decision for an intelligence match"
+    )
+    intel_review.add_argument("match_id", type=int)
+    intel_review.add_argument(
+        "--status",
+        required=True,
+        choices=[status.value for status in AnalysisStatus],
+    )
+    intel_review.add_argument("--note", required=True)
+    intel_history = intel_sub.add_parser(
+        "history", help="Show intelligence fetch and analysis history"
+    )
+    intel_history.add_argument("--program-id", type=int)
+    intel_cves = intel_sub.add_parser("cache", help="List locally cached CVE records")
 
     programs = subparsers.add_parser("programs", help="Discover and manage programs")
     programs_sub = programs.add_subparsers(dest="programs_command", required=True)
@@ -455,6 +502,87 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Report generation failed: %s", exc)
             return 1
 
+    if args.command == "intel":
+        intelligence = IntelligenceService(storage)
+        try:
+            if args.intel_command == "cve":
+                record = intelligence.lookup_cve(args.cve_id)
+                print(json.dumps(_cve_summary(record), indent=2, ensure_ascii=False))
+                return 0
+            if args.intel_command == "search":
+                records = intelligence.search_cves(args.keyword, limit=args.limit)
+                print(
+                    json.dumps(
+                        [_cve_summary(record) for record in records],
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.intel_command == "analyze":
+                result = intelligence.analyze_program(
+                    args.program_id,
+                    asset_importance=args.asset_importance,
+                    program_factor=args.program_factor,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "run_id": result.run_id,
+                            "program_id": result.program_id,
+                            "matches": list(result.matches),
+                            "relations": list(result.relations),
+                            "skipped_findings": result.skipped_findings,
+                            "warning": "Potential matches are not confirmed vulnerabilities.",
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.intel_command == "matches":
+                print(
+                    json.dumps(
+                        intelligence.matches_for_program(args.program_id),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.intel_command == "review":
+                print(
+                    json.dumps(
+                        intelligence.review_match(
+                            args.match_id, args.status, args.note
+                        ),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.intel_command == "history":
+                print(
+                    json.dumps(
+                        intelligence.runs(args.program_id),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.intel_command == "cache":
+                print(
+                    json.dumps(
+                        intelligence.cached_cves(),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Intelligence error: {exc}", file=sys.stderr)
+            logger.error("Vulnerability intelligence operation failed: %s", exc)
+            return 1
+
     if args.command == "programs":
         service = DiscoveryService(storage)
         try:
@@ -624,6 +752,31 @@ def _print_programs(records: Sequence[sqlite3.Row]) -> None:
             f"visibility={record['visibility']} status={record['status']} "
             f"url={record['policy_url']}"
         )
+
+
+def _cve_summary(record: object) -> dict[str, object]:
+    return {
+        "cve_id": getattr(record, "cve_id"),
+        "status": getattr(record, "status"),
+        "description": getattr(record, "description"),
+        "published_at": getattr(record, "published_at"),
+        "modified_at": getattr(record, "modified_at"),
+        "products": [
+            product.__dict__ for product in getattr(record, "products")
+        ],
+        "cvss": {
+            "version": getattr(record, "cvss_version"),
+            "score": getattr(record, "cvss_score"),
+            "severity": getattr(record, "cvss_severity"),
+            "source": "official NVD data" if getattr(record, "cvss_score") is not None else None,
+        },
+        "references": list(getattr(record, "references")),
+        "known_exploited": getattr(record, "known_exploited"),
+        "kev_date_added": getattr(record, "kev_date_added"),
+        "fetched_at": getattr(record, "fetched_at"),
+        "source_metadata": getattr(record, "source_metadata"),
+        "stale": getattr(record, "stale"),
+    }
 
 
 def _watch_sync(

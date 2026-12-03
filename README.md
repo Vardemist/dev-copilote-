@@ -149,6 +149,8 @@ cannot independently prove that a policy or invitation is valid. Any imported
 scope/policy change invalidates the approval fingerprint until the policy is
 reviewed and approved again. Exclusions always take priority. Exact host rules
 match only that host; `*.example.org` matches subdomains, not the apex.
+An HTTP(S) URL scope without an explicit port only authorizes the scheme's
+default port; explicit ports are matched exactly.
 
 ```text
 ares scope check PROGRAM_ID https://app.example.org
@@ -185,6 +187,32 @@ confidence, exposure, impact, and an explicit program factor; the report records
 the rationale. Reports are local outputs only and are never submitted
 automatically. See [docs/phase3.md](docs/phase3.md) for the module layout,
 limitations, and safe offline test instructions.
+
+## Phase 4 — Vulnerability intelligence
+
+Phase 4 queries public NVD/CVE.org/CISA KEV advisory metadata and correlates it
+with cached Phase 3 observations. It requires direct network mode for advisory
+downloads; analysis itself is local and requires previously cached advisories.
+Product banners alone do not establish vulnerability: only precise documented
+product/version matches are marked potential, unknown versions need review, and
+clearly non-affected versions are flagged as false positives. Official CVSS is
+kept separate from ARES's contextual priority estimate. Human review decisions
+are recorded and preserved; analysis never marks a vulnerability validated.
+
+```text
+ares intel search nginx [--limit 20]
+ares intel cve CVE-2025-12345
+ares intel cache
+ares intel analyze PROGRAM_ID
+ares intel analyze PROGRAM_ID --asset-importance 1.4 --program-factor 1.0
+ares intel matches PROGRAM_ID
+ares intel review MATCH_ID --status NEEDS_REVIEW --note "Explain the decision"
+ares intel history [--program-id PROGRAM_ID]
+```
+
+The SQLite schema migrates additively to version 6. Findings remain integrated
+with existing JSON/Markdown/HTML reports. See [docs/phase4.md](docs/phase4.md)
+for data sources, status semantics, scoring, limitations, and offline tests.
 
 ## ARES update manager
 

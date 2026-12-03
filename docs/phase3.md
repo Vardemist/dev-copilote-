@@ -43,7 +43,10 @@ The approval records a fingerprint of the program state and scope rules. A
 changed fingerprint, missing approval, inactive program, missing invitation,
 malformed target, or exclusion causes a denial. Any matching exclusion wins.
 Patterns support exact hostnames, explicit `*.domain` subdomains, IP literals,
-CIDR ranges, HTTP(S) URLs, and URL paths/ports. Wildcards do not include the
+CIDR ranges, HTTP(S) URLs, and URL paths/ports. An HTTP(S) URL scope without an
+explicit port is limited to the scheme's default port (80 for HTTP, 443 for
+HTTPS); an explicit port is matched exactly. Host-only rules retain hostname
+matching independent of URL scheme and port. Wildcards do not include the
 apex. Unsupported or malformed patterns do not grant access.
 
 Target actions use a closed allowlist. Active checks require direct network

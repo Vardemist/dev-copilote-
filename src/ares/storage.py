@@ -152,6 +152,9 @@ class Storage:
                 version = 4
             if version < 5:
                 _migrate_to_v5(connection)
+                version = 5
+            if version < 6:
+                _migrate_to_v6(connection)
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -442,3 +445,106 @@ def _migrate_to_v5(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute("PRAGMA user_version = 5")
+
+
+def _migrate_to_v6(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS cve_intelligence (
+            cve_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            description TEXT NOT NULL,
+            published_at TEXT,
+            modified_at TEXT,
+            products_json TEXT NOT NULL,
+            cvss_json TEXT NOT NULL,
+            references_json TEXT NOT NULL,
+            kev_json TEXT NOT NULL,
+            weakness_ids_json TEXT NOT NULL,
+            source_metadata_json TEXT NOT NULL DEFAULT '{}',
+            fetched_at TEXT NOT NULL,
+            source_hash TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cve_intelligence_modified
+            ON cve_intelligence(modified_at);
+        CREATE TABLE IF NOT EXISTS intelligence_runs (
+            id INTEGER PRIMARY KEY,
+            program_id INTEGER,
+            operation TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            duration_ms INTEGER,
+            status TEXT NOT NULL,
+            records INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_intelligence_runs_program
+            ON intelligence_runs(program_id, started_at);
+        CREATE TABLE IF NOT EXISTS intelligence_matches (
+            id INTEGER PRIMARY KEY,
+            match_key TEXT NOT NULL UNIQUE,
+            program_id INTEGER NOT NULL,
+            asset_id INTEGER,
+            finding_id INTEGER,
+            cve_id TEXT,
+            cwe_id TEXT,
+            match_type TEXT NOT NULL,
+            system_status TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            rationale_json TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            risk_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            decision_status TEXT,
+            reviewer_note TEXT,
+            reviewed_at TEXT,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE CASCADE,
+            FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE SET NULL,
+            FOREIGN KEY (finding_id) REFERENCES findings(id) ON DELETE SET NULL,
+            FOREIGN KEY (cve_id) REFERENCES cve_intelligence(cve_id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_intelligence_matches_program
+            ON intelligence_matches(program_id, asset_id);
+        CREATE TABLE IF NOT EXISTS intelligence_reviews (
+            id INTEGER PRIMARY KEY,
+            match_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            note TEXT NOT NULL,
+            reviewed_at TEXT NOT NULL,
+            FOREIGN KEY (match_id) REFERENCES intelligence_matches(id)
+                ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_intelligence_reviews_match
+            ON intelligence_reviews(match_id, reviewed_at);
+        CREATE TABLE IF NOT EXISTS intelligence_relations (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL,
+            source_match_id INTEGER NOT NULL,
+            target_match_id INTEGER NOT NULL,
+            relation_type TEXT NOT NULL,
+            rationale TEXT NOT NULL,
+            FOREIGN KEY (run_id) REFERENCES intelligence_runs(id) ON DELETE CASCADE,
+            FOREIGN KEY (source_match_id) REFERENCES intelligence_matches(id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (target_match_id) REFERENCES intelligence_matches(id)
+                ON DELETE CASCADE,
+            UNIQUE(run_id, source_match_id, target_match_id, relation_type)
+        );
+        """
+    )
+    run_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(intelligence_runs)")
+    }
+    if "duration_ms" not in run_columns:
+        connection.execute("ALTER TABLE intelligence_runs ADD COLUMN duration_ms INTEGER")
+    cve_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(cve_intelligence)")
+    }
+    if "source_metadata_json" not in cve_columns:
+        connection.execute(
+            "ALTER TABLE cve_intelligence ADD COLUMN source_metadata_json "
+            "TEXT NOT NULL DEFAULT '{}'"
+        )
+    connection.execute("PRAGMA user_version = 6")

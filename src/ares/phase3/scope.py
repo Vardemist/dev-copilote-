@@ -376,6 +376,8 @@ def _parse_rule(value: str) -> tuple[str, str, int | None, str, str | None] | No
         port = parsed.port
     except ValueError:
         return None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parsed.scheme)
     if port is not None and not 1 <= port <= 65535:
         return None
     return kind, host, port, parsed.path or "/", parsed.scheme or None
@@ -393,7 +395,7 @@ def _matches(rule: str, target: _Target) -> bool:
             return False
     if scheme is not None and target.scheme is not None and target.scheme != scheme:
         return False
-    if port is not None and target.port != port:
+    if target.scheme is not None and port is not None and target.port != port:
         return False
     if not target.path.startswith(path.rstrip("/") or "/"):
         return False

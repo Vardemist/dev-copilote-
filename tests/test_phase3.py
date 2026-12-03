@@ -147,6 +147,31 @@ def test_wildcard_url_scope_respects_scheme_path_and_apex(tmp_path: Path):
     ).allowed
 
 
+def test_url_scope_defaults_to_the_scheme_port(tmp_path: Path):
+    storage, program_id = _database(
+        tmp_path,
+        includes=("https://example.test",),
+        excludes=(),
+    )
+    scope = _approve(storage, program_id)
+
+    assert scope.check(program_id, "example.test").allowed
+    assert scope.check(
+        program_id,
+        "https://example.test/",
+        action="http_head",
+        active=True,
+        human_approved=True,
+    ).allowed
+    assert not scope.check(
+        program_id,
+        "https://example.test:8443/",
+        action="http_head",
+        active=True,
+        human_approved=True,
+    ).allowed
+
+
 def test_active_recon_requires_program_permission_and_per_operation_confirmation(
     tmp_path: Path,
 ):
