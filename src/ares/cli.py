@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sqlite3
+import sys
+import time
+from logging import Logger
+from pathlib import Path
+from typing import Sequence
 
 from .ai import OllamaClient
-from .config import NetworkMode, load_settings
+from .config import Settings, load_settings
+from .discovery import DiscoveryService
+from .discovery.service import SyncAlreadyRunning, SyncResult
 from .logging import configure_logging
 from .storage import Storage
 
@@ -15,7 +24,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("start", help="Initialize ARES")
+    start = subparsers.add_parser("start", help="Initialize ARES")
+    start.add_argument(
+        "--watch-sync",
+        action="store_true",
+        help="Keep running and synchronize local feeds on the configured schedule",
+    )
     subparsers.add_parser("status", help="Show local status")
     subparsers.add_parser("doctor", help="Verify the installation")
 
@@ -28,10 +42,39 @@ def build_parser() -> argparse.ArgumentParser:
     config = subparsers.add_parser("config", help="Manage configuration")
     config_sub = config.add_subparsers(dest="config_command", required=True)
     config_sub.add_parser("show", help="Show non-secret configuration")
+
+    programs = subparsers.add_parser("programs", help="Discover and manage programs")
+    programs_sub = programs.add_subparsers(dest="programs_command", required=True)
+    discover = programs_sub.add_parser("discover", help="Discover from registered feeds")
+    discover.add_argument("--file", type=Path, help="Register and read a local JSON feed")
+    discover.add_argument("--name", help="Name this local feed")
+    listing = programs_sub.add_parser("list", help="List stored programs")
+    listing.add_argument("--platform")
+    search = programs_sub.add_parser("search", help="Search stored programs")
+    search.add_argument("query")
+    search.add_argument("--platform")
+    show = programs_sub.add_parser("show", help="Show a stored program")
+    show.add_argument("program_id", type=int)
+    programs_sub.add_parser("refresh", help="Refresh all registered local feeds")
+
+    sync = subparsers.add_parser("sync", help="Synchronize discovery sources")
+    sync.add_argument("--watch", action="store_true", help="Run periodically until stopped")
+    sync.add_argument(
+        "--interval-hours",
+        type=int,
+        help="Override the saved interval for this watch process",
+    )
+    sync_sub = sync.add_subparsers(dest="sync_command")
+    sync_sub.add_parser("status", help="Show source and synchronization status")
+    sync_sub.add_parser("history", help="Show synchronization history")
+    sync_config = sync_sub.add_parser("config", help="Show or set synchronization config")
+    sync_config.add_argument("--interval-hours", type=int)
+    sync_sub.add_parser("pause", help="Pause automatic synchronization")
+    sync_sub.add_parser("resume", help="Resume automatic synchronization")
     return parser
 
 
-def initialize() -> tuple[object, Storage, object]:
+def initialize() -> tuple[Settings, Storage, Logger]:
     settings = load_settings()
     settings.home.mkdir(parents=True, exist_ok=True)
     storage = Storage(settings.db_path)
@@ -51,7 +94,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Data: {settings.home}")
         logger.info("ARES started")
         storage.audit(tool="cli", result="started")
-        return 0
+        service = DiscoveryService(storage)
+        if args.watch_sync:
+            return _watch_sync(service)
+        return int(not _print_sync_results(service.run_if_due()))
 
     if args.command == "status":
         ollama = OllamaClient(settings.ollama_url, settings.ollama_model)
@@ -99,7 +145,123 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "programs":
+        service = DiscoveryService(storage)
+        try:
+            if args.programs_command == "discover":
+                source_id = None
+                if args.file:
+                    source_id = service.register_local_feed(args.file, args.name)
+                return int(not _print_sync_results(service.sync_all(source_id)))
+            if args.programs_command == "refresh":
+                return int(not _print_sync_results(service.sync_all()))
+            if args.programs_command == "list":
+                records = service.search_programs(platform=args.platform)
+                _print_programs(records)
+                return 0
+            if args.programs_command == "search":
+                records = service.search_programs(args.query, args.platform)
+                _print_programs(records)
+                return 0
+            if args.programs_command == "show":
+                record = service.get_program(args.program_id)
+                if record is None:
+                    print(f"Program {args.program_id} not found", file=sys.stderr)
+                    return 1
+                print(json.dumps(dict(record), indent=2, ensure_ascii=False))
+                history = service.program_history(args.program_id)
+                print(f"History entries: {len(history)}")
+                return 0
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Discovery error: {exc}", file=sys.stderr)
+            logger.error("Discovery operation failed: %s", exc)
+            return 1
+
+    if args.command == "sync":
+        service = DiscoveryService(storage)
+        if args.sync_command == "status":
+            print(f"Configuration: {service.config()}")
+            for source in service.list_sources():
+                print(
+                    f"{source['name']}: {source['last_status'] or 'not synchronized'} "
+                    f"({source['source_uri']})"
+                )
+            for connector in service.history(10):
+                if connector["status"] == "disabled":
+                    print(f"{connector['source_name']}: disabled")
+            return 0
+        if args.sync_command == "history":
+            for record in service.history():
+                print(
+                    f"{record['started_at']} {record['source_name']} "
+                    f"{record['status']} discovered={record['discovered']} "
+                    f"new={record['inserted']} updated={record['updated']} "
+                    f"unchanged={record['unchanged']}"
+                    + (f" error={record['error']}" if record["error"] else "")
+                )
+            return 0
+        if args.sync_command == "config":
+            if args.interval_hours is not None:
+                service.set_interval(args.interval_hours)
+            print(service.config())
+            return 0
+        if args.sync_command == "pause":
+            service.set_paused(True)
+            print("Automatic synchronization paused")
+            return 0
+        if args.sync_command == "resume":
+            service.set_paused(False)
+            print("Automatic synchronization resumed")
+            return 0
+        if args.watch:
+            if args.interval_hours is not None:
+                service.set_interval(args.interval_hours)
+            return _watch_sync(service)
+        return int(not _print_sync_results(service.sync_all()))
+
     return 2
+
+
+def _print_sync_results(results: Sequence[SyncResult]) -> bool:
+    if not results:
+        print("No synchronization due or synchronization is paused")
+        return True
+    for result in results:
+        print(
+            f"{result.source_name}: {result.status} "
+            f"discovered={result.discovered} new={result.inserted} "
+            f"updated={result.updated} unchanged={result.unchanged}"
+            + (f" error={result.error}" if result.error else "")
+        )
+    return all(result.status != "failed" for result in results)
+
+
+def _print_programs(records: Sequence[sqlite3.Row]) -> None:
+    if not records:
+        print("No programs found")
+        return
+    for record in records:
+        print(
+            f"#{record['id']} {record['name']} [{record['platform']}] "
+            f"visibility={record['visibility']} status={record['status']} "
+            f"url={record['policy_url']}"
+        )
+
+
+def _watch_sync(service: DiscoveryService) -> int:
+    config = service.config()
+    interval = int(config["interval_hours"])
+    print(f"Automatic sync watcher active; interval={interval}h. Press Ctrl+C to stop.")
+    try:
+        while True:
+            try:
+                _print_sync_results(service.run_if_due())
+            except SyncAlreadyRunning:
+                print("Synchronization already active; this cycle was skipped")
+            time.sleep(min(interval * 3600, 60))
+    except KeyboardInterrupt:
+        print("Synchronization watcher stopped")
+        return 0
 
 
 if __name__ == "__main__":

@@ -140,7 +140,9 @@ class Storage:
     def migrate(self) -> int:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
-            connection.execute("PRAGMA user_version = 1")
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 2:
+                _migrate_to_v2(connection)
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -188,3 +190,94 @@ class Storage:
             raise FileNotFoundError(backup)
         with sqlite3.connect(backup) as source, sqlite3.connect(self.db_path) as target:
             source.backup(target)
+
+
+def _migrate_to_v2(connection: sqlite3.Connection) -> None:
+    columns = {
+        "external_id": "TEXT",
+        "company": "TEXT",
+        "description": "TEXT",
+        "program_type": "TEXT",
+        "visibility": "TEXT NOT NULL DEFAULT 'unknown'",
+        "reward_type": "TEXT",
+        "min_reward": "TEXT",
+        "max_reward": "TEXT",
+        "in_scope_json": "TEXT",
+        "out_of_scope_json": "TEXT",
+        "access_conditions": "TEXT",
+        "source_created_at": "TEXT",
+        "source_updated_at": "TEXT",
+        "provenance": "TEXT",
+        "source_connector": "TEXT",
+        "program_key": "TEXT",
+        "last_fetched_at": "TEXT",
+        "last_successful_sync_at": "TEXT",
+    }
+    existing = {
+        row[1] for row in connection.execute("PRAGMA table_info(programs)")
+    }
+    for column, declaration in columns.items():
+        if column not in existing:
+            connection.execute(
+                f"ALTER TABLE programs ADD COLUMN {column} {declaration}"
+            )
+    connection.execute(
+        "UPDATE programs SET program_key = 'legacy:' || id WHERE program_key IS NULL"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_programs_program_key "
+        "ON programs(program_key)"
+    )
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS discovery_sources (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            source_uri TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            added_at TEXT NOT NULL,
+            last_attempt_at TEXT,
+            last_success_at TEXT,
+            last_status TEXT,
+            last_error TEXT,
+            last_content_hash TEXT
+        );
+        CREATE TABLE IF NOT EXISTS program_history (
+            id INTEGER PRIMARY KEY,
+            program_id INTEGER NOT NULL,
+            changed_at TEXT NOT NULL,
+            change_type TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            provenance TEXT NOT NULL,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE RESTRICT
+        );
+        CREATE INDEX IF NOT EXISTS idx_program_history_program_changed
+            ON program_history(program_id, changed_at);
+        CREATE TABLE IF NOT EXISTS source_programs (
+            source_id INTEGER NOT NULL,
+            program_id INTEGER NOT NULL,
+            PRIMARY KEY(source_id, program_id),
+            FOREIGN KEY (source_id) REFERENCES discovery_sources(id) ON DELETE CASCADE,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE RESTRICT
+        );
+        CREATE TABLE IF NOT EXISTS sync_runs (
+            id INTEGER PRIMARY KEY,
+            source_name TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            status TEXT NOT NULL,
+            discovered INTEGER NOT NULL DEFAULT 0,
+            inserted INTEGER NOT NULL DEFAULT 0,
+            updated INTEGER NOT NULL DEFAULT 0,
+            unchanged INTEGER NOT NULL DEFAULT 0,
+            error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS sync_locks (
+            name TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            acquired_at TEXT NOT NULL
+        );
+        """
+    )
+    connection.execute("PRAGMA user_version = 2")

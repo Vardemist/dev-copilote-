@@ -8,7 +8,7 @@ from ares.storage import Storage
 
 def test_startup_creates_database(tmp_path: Path):
     storage = Storage(tmp_path / "data" / "ares.db")
-    assert storage.migrate() == 1
+    assert storage.migrate() == 2
     assert storage.db_path.is_file()
 
 
