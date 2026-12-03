@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
+import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -157,6 +161,28 @@ class Storage:
                 _migrate_to_v6(connection)
                 version = 6
             if version < 7:
+                partial_tables = _existing_v7_tables(connection)
+                if partial_tables:
+                    backup_path = self.get_setting("migration.v7.backup_path")
+                    recovery_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        ("migration.v7.status", "recovery_required", recovery_at),
+                    )
+                    connection.commit()
+                    raise MigrationRecoveryRequired(
+                        "Found incomplete v7 schema objects "
+                        f"({', '.join(partial_tables)}). No automatic restore was "
+                        "performed. Verify the recorded pre-migration backup and "
+                        "restore it explicitly before retrying"
+                        + (f": {backup_path}" if backup_path else ".")
+                    )
+
+                # The backup must contain the fully committed v6 schema, not
+                # uncommitted changes from the preceding migrations.
+                connection.commit()
                 backup_dir = self.db_path.parent / "backups"
                 pre_migration = self.backup(backup_dir)
                 now = datetime.now(timezone.utc).isoformat()
@@ -166,7 +192,41 @@ class Storage:
                     "value=excluded.value, updated_at=excluded.updated_at",
                     ("migration.v7.backup_path", str(pre_migration), now),
                 )
-                _migrate_to_v7(connection)
+                connection.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value=excluded.value, updated_at=excluded.updated_at",
+                    ("migration.v7.status", "in_progress", now),
+                )
+                connection.commit()
+
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v7(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                        ("complete", completed_at, "migration.v7.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value = ?, updated_at = ? "
+                            "WHERE key = ?",
+                            ("failed", failed_at, "migration.v7.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v7.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -202,18 +262,97 @@ class Storage:
 
     def backup(self, backup_dir: Path) -> Path:
         backup_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        destination = backup_dir / f"ares-{timestamp}.sqlite3"
-        with sqlite3.connect(self.db_path) as source, sqlite3.connect(destination) as target:
-            source.backup(target)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        destination = backup_dir / f"ares-{timestamp}-{uuid.uuid4().hex}.sqlite3"
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=backup_dir
+        )
+        os.close(descriptor)
+        temporary_path = Path(temporary_name)
+        try:
+            with closing(sqlite3.connect(self.db_path)) as source:
+                with closing(sqlite3.connect(temporary_path)) as target:
+                    source.backup(target)
+                    target.commit()
+                    _check_database_integrity(target)
+            os.replace(temporary_path, destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
         return destination
 
     def restore(self, backup_path: Path) -> None:
         backup = backup_path.resolve()
         if not backup.is_file():
             raise FileNotFoundError(backup)
-        with sqlite3.connect(backup) as source, sqlite3.connect(self.db_path) as target:
-            source.backup(target)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{self.db_path.name}.", suffix=".restore", dir=self.db_path.parent
+        )
+        os.close(descriptor)
+        temporary_path = Path(temporary_name)
+        try:
+            with closing(sqlite3.connect(backup)) as source:
+                with closing(sqlite3.connect(temporary_path)) as target:
+                    source.backup(target)
+                    target.commit()
+                    _check_database_integrity(target)
+            os.replace(temporary_path, self.db_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+
+class MigrationRecoveryRequired(RuntimeError):
+    """Raised when an incomplete v7 schema requires explicit database recovery."""
+
+
+_V7_TABLES = (
+    "knowledge_sources",
+    "knowledge_documents",
+    "knowledge_chunks",
+    "knowledge_embeddings",
+    "learning_feedback",
+    "learning_experiences",
+    "training_datasets",
+    "training_runs",
+    "model_versions",
+    "benchmark_runs",
+    "benchmark_results",
+    "phase_registry",
+    "phase_criteria",
+    "phase_test_runs",
+    "phase_validations",
+    "phase_releases",
+    "release_artifacts",
+    "release_history",
+)
+
+
+def _existing_v7_tables(connection: sqlite3.Connection) -> list[str]:
+    existing = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    return [table for table in _V7_TABLES if table in existing]
+
+
+def _check_database_integrity(connection: sqlite3.Connection) -> None:
+    result = connection.execute("PRAGMA quick_check").fetchone()
+    if result is None or result[0] != "ok":
+        detail = result[0] if result is not None else "no result"
+        raise sqlite3.DatabaseError(f"SQLite integrity check failed: {detail}")
+
+
+def _execute_sql_script(connection: sqlite3.Connection, script: str) -> None:
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            if statement.strip():
+                connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise sqlite3.ProgrammingError("Incomplete SQL statement in migration script")
 
 
 def _migrate_to_v2(connection: sqlite3.Connection) -> None:
@@ -563,7 +702,8 @@ def _migrate_to_v6(connection: sqlite3.Connection) -> None:
 
 
 def _migrate_to_v7(connection: sqlite3.Connection) -> None:
-    connection.executescript(
+    _execute_sql_script(
+        connection,
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
             id INTEGER PRIMARY KEY,

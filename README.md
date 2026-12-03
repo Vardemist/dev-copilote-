@@ -214,6 +214,9 @@ The SQLite schema migrates additively to version 6. Findings remain integrated
 with existing JSON/Markdown/HTML reports. See [docs/phase4.md](docs/phase4.md)
 for data sources, status semantics, scoring, limitations, and offline tests.
 
+SQLite v7 migration and manual recovery behavior is documented in
+[docs/sqlite-migration-recovery.md](docs/sqlite-migration-recovery.md).
+
 ## ARES update manager
 
 ARES checks the official repository's stable GitHub Releases on `ares start`

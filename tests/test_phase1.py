@@ -1,9 +1,13 @@
+import sqlite3
 from pathlib import Path
 
+import pytest
+
+from ares import storage as storage_module
 from ares.ai import OllamaClient
 from ares.config import load_settings
 from ares.security import ActionLevel, authorize
-from ares.storage import Storage
+from ares.storage import MigrationRecoveryRequired, Storage
 
 
 def test_startup_creates_database(tmp_path: Path):
@@ -90,3 +94,99 @@ def test_phase5_migration_is_additive_and_backup_is_recorded(tmp_path: Path):
         "release_history",
     }
     assert required <= tables
+
+
+def _downgrade_to_v6(storage: Storage) -> None:
+    storage.migrate()
+    with storage.connect() as connection:
+        for table in reversed(storage_module._V7_TABLES):
+            connection.execute(f'DROP TABLE "{table}"')
+        connection.execute("PRAGMA user_version = 6")
+
+
+def test_v7_migration_failure_rolls_back_and_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    storage = Storage(tmp_path / "ares.db")
+    _downgrade_to_v6(storage)
+    storage.set_setting("migration_test.data", "preserve")
+
+    execute_sql_script = storage_module._execute_sql_script
+
+    def fail_midway(connection: sqlite3.Connection, script: str) -> None:
+        statement = ""
+        executed = 0
+        for line in script.splitlines():
+            statement += line + "\n"
+            if sqlite3.complete_statement(statement):
+                if statement.strip():
+                    connection.execute(statement)
+                    executed += 1
+                    if executed == 8:
+                        raise sqlite3.OperationalError("simulated v7 failure")
+                statement = ""
+
+    monkeypatch.setattr(storage_module, "_execute_sql_script", fail_midway)
+
+    with pytest.raises(sqlite3.OperationalError, match="simulated v7 failure"):
+        storage.migrate()
+
+    assert storage.get_setting("migration_test.data") == "preserve"
+    assert storage.get_setting("migration.v7.status") == "failed"
+    backup_path = Path(storage.get_setting("migration.v7.backup_path"))
+    assert backup_path.is_file()
+    with sqlite3.connect(backup_path) as backup:
+        assert backup.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert backup.execute("PRAGMA user_version").fetchone()[0] == 6
+    with storage.connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert not (set(storage_module._V7_TABLES) & tables)
+
+    monkeypatch.setattr(storage_module, "_execute_sql_script", execute_sql_script)
+    assert storage.migrate() == 7
+    assert storage.get_setting("migration_test.data") == "preserve"
+    assert storage.get_setting("migration.v7.status") == "complete"
+
+
+def test_partial_v7_schema_requires_explicit_verified_restore(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    _downgrade_to_v6(storage)
+    storage.set_setting("migration_test.data", "preserve")
+    backup_path = storage.backup(tmp_path / "recovery-backups")
+    storage.set_setting("migration.v7.backup_path", str(backup_path))
+
+    with storage.connect() as connection:
+        connection.execute("CREATE TABLE knowledge_sources (id INTEGER PRIMARY KEY)")
+
+    with pytest.raises(MigrationRecoveryRequired, match="No automatic restore"):
+        storage.migrate()
+
+    assert storage.get_setting("migration.v7.status") == "recovery_required"
+    with storage.connect() as connection:
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'knowledge_sources'"
+        ).fetchone()
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+
+    storage.restore(backup_path)
+    assert storage.get_setting("migration_test.data") == "preserve"
+    assert storage.migrate() == 7
+
+
+def test_restore_rejects_invalid_backup_without_replacing_database(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    storage.set_setting("migration_test.data", "preserve")
+    invalid_backup = tmp_path / "not-a-database.sqlite3"
+    invalid_backup.write_bytes(b"not a sqlite database")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        storage.restore(invalid_backup)
+
+    assert storage.get_setting("migration_test.data") == "preserve"
