@@ -155,6 +155,18 @@ class Storage:
                 version = 5
             if version < 6:
                 _migrate_to_v6(connection)
+                version = 6
+            if version < 7:
+                backup_dir = self.db_path.parent / "backups"
+                pre_migration = self.backup(backup_dir)
+                now = datetime.now(timezone.utc).isoformat()
+                connection.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value=excluded.value, updated_at=excluded.updated_at",
+                    ("migration.v7.backup_path", str(pre_migration), now),
+                )
+                _migrate_to_v7(connection)
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -548,3 +560,250 @@ def _migrate_to_v6(connection: sqlite3.Connection) -> None:
             "TEXT NOT NULL DEFAULT '{}'"
         )
     connection.execute("PRAGMA user_version = 6")
+
+
+def _migrate_to_v7(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_sources (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            source_uri TEXT NOT NULL,
+            license TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            schedule TEXT,
+            last_attempt_at TEXT,
+            last_success_at TEXT,
+            last_status TEXT,
+            last_error TEXT,
+            last_content_hash TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(name, source_uri)
+        );
+        CREATE TABLE IF NOT EXISTS knowledge_documents (
+            id INTEGER PRIMARY KEY,
+            source_id INTEGER,
+            external_id TEXT,
+            title TEXT,
+            text TEXT NOT NULL,
+            publication_at TEXT,
+            retrieved_at TEXT NOT NULL,
+            version TEXT,
+            license TEXT,
+            fingerprint TEXT NOT NULL UNIQUE,
+            origin_uri TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            obsolete INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (source_id) REFERENCES knowledge_sources(id)
+                ON DELETE SET NULL
+        );
+        CREATE TABLE IF NOT EXISTS knowledge_chunks (
+            id INTEGER PRIMARY KEY,
+            document_id INTEGER NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            category TEXT,
+            technology TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (document_id) REFERENCES knowledge_documents(id)
+                ON DELETE CASCADE,
+            UNIQUE(document_id, chunk_index)
+        );
+        CREATE TABLE IF NOT EXISTS knowledge_embeddings (
+            id INTEGER PRIMARY KEY,
+            chunk_id INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            dimensions INTEGER NOT NULL,
+            vector_json TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (chunk_id) REFERENCES knowledge_chunks(id)
+                ON DELETE CASCADE,
+            UNIQUE(chunk_id, provider, model, fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_knowledge_documents_external
+            ON knowledge_documents(external_id);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_documents_fingerprint
+            ON knowledge_documents(fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_category
+            ON knowledge_chunks(category);
+
+        CREATE TABLE IF NOT EXISTS learning_feedback (
+            id INTEGER PRIMARY KEY,
+            feedback_type TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            validation_level TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS learning_experiences (
+            id INTEGER PRIMARY KEY,
+            experience_type TEXT NOT NULL,
+            description TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            validated INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS training_datasets (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            fingerprint TEXT NOT NULL UNIQUE,
+            manifest_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS training_runs (
+            id INTEGER PRIMARY KEY,
+            dataset_id INTEGER,
+            run_type TEXT NOT NULL,
+            base_model TEXT,
+            status TEXT NOT NULL,
+            configuration_json TEXT NOT NULL,
+            metrics_json TEXT NOT NULL DEFAULT '{}',
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            error TEXT,
+            FOREIGN KEY (dataset_id) REFERENCES training_datasets(id)
+                ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS model_versions (
+            id INTEGER PRIMARY KEY,
+            identifier TEXT NOT NULL,
+            version TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            configuration_json TEXT NOT NULL,
+            evaluation_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL,
+            activated_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(identifier, version)
+        );
+
+        CREATE TABLE IF NOT EXISTS benchmark_runs (
+            id INTEGER PRIMARY KEY,
+            benchmark_key TEXT NOT NULL,
+            model_identifier TEXT,
+            model_version TEXT,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            report_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS benchmark_results (
+            id INTEGER PRIMARY KEY,
+            benchmark_run_id INTEGER NOT NULL,
+            metric TEXT NOT NULL,
+            value REAL,
+            threshold REAL,
+            passed INTEGER,
+            details_json TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (benchmark_run_id) REFERENCES benchmark_runs(id)
+                ON DELETE CASCADE,
+            UNIQUE(benchmark_run_id, metric)
+        );
+
+        CREATE TABLE IF NOT EXISTS phase_registry (
+            id INTEGER PRIMARY KEY,
+            phase_key TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL,
+            description TEXT NOT NULL,
+            dependencies_json TEXT NOT NULL DEFAULT '[]',
+            features_json TEXT NOT NULL DEFAULT '[]',
+            success_criteria_json TEXT NOT NULL DEFAULT '[]',
+            associated_tests_json TEXT NOT NULL DEFAULT '[]',
+            state TEXT NOT NULL,
+            git_commit TEXT,
+            published_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS phase_criteria (
+            id INTEGER PRIMARY KEY,
+            phase_id INTEGER NOT NULL,
+            criterion_key TEXT NOT NULL,
+            description TEXT NOT NULL,
+            required INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(phase_id, criterion_key),
+            FOREIGN KEY (phase_id) REFERENCES phase_registry(id)
+                ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS phase_test_runs (
+            id INTEGER PRIMARY KEY,
+            phase_id INTEGER,
+            test_suite TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            report_path TEXT,
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (phase_id) REFERENCES phase_registry(id)
+                ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS phase_validations (
+            id INTEGER PRIMARY KEY,
+            phase_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            report_json TEXT NOT NULL,
+            report_path TEXT,
+            validated_at TEXT NOT NULL,
+            validator TEXT NOT NULL,
+            FOREIGN KEY (phase_id) REFERENCES phase_registry(id)
+                ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS phase_releases (
+            id INTEGER PRIMARY KEY,
+            phase_id INTEGER NOT NULL,
+            release_type TEXT NOT NULL,
+            version TEXT NOT NULL,
+            state TEXT NOT NULL,
+            authorization TEXT,
+            authorized_by TEXT,
+            authorized_at TEXT,
+            git_tag TEXT,
+            changelog_path TEXT,
+            manifest_path TEXT,
+            test_report_path TEXT,
+            created_at TEXT NOT NULL,
+            published_at TEXT,
+            FOREIGN KEY (phase_id) REFERENCES phase_registry(id)
+                ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS release_artifacts (
+            id INTEGER PRIMARY KEY,
+            release_id INTEGER NOT NULL,
+            artifact_path TEXT NOT NULL,
+            artifact_type TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (release_id) REFERENCES phase_releases(id)
+                ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS release_history (
+            id INTEGER PRIMARY KEY,
+            release_id INTEGER,
+            event_type TEXT NOT NULL,
+            event_data_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (release_id) REFERENCES phase_releases(id)
+                ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_phase_registry_state
+            ON phase_registry(state);
+        CREATE INDEX IF NOT EXISTS idx_phase_test_runs_phase
+            ON phase_test_runs(phase_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_phase_validations_phase
+            ON phase_validations(phase_id, validated_at);
+        CREATE INDEX IF NOT EXISTS idx_phase_releases_phase
+            ON phase_releases(phase_id, created_at);
+        """
+    )
+    connection.execute("PRAGMA user_version = 7")

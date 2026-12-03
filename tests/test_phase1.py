@@ -8,7 +8,7 @@ from ares.storage import Storage
 
 def test_startup_creates_database(tmp_path: Path):
     storage = Storage(tmp_path / "data" / "ares.db")
-    assert storage.migrate() == 6
+    assert storage.migrate() == 7
     assert storage.db_path.is_file()
 
 
@@ -48,3 +48,45 @@ def test_ollama_unavailable_is_reported():
     healthy, detail = client.health()
     assert not healthy
     assert detail
+
+
+def test_phase5_migration_is_additive_and_backup_is_recorded(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    assert storage.migrate() == 7
+    storage.set_setting("network_mode", "offline")
+
+    assert storage.migrate() == 7
+    assert storage.get_setting("network_mode") == "offline"
+    assert storage.db_path.is_file()
+    backup_path = storage.get_setting("migration.v7.backup_path")
+    assert backup_path
+    assert Path(backup_path).is_file()
+
+    with storage.connect() as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    required = {
+        "knowledge_sources",
+        "knowledge_documents",
+        "knowledge_chunks",
+        "knowledge_embeddings",
+        "learning_feedback",
+        "learning_experiences",
+        "training_datasets",
+        "training_runs",
+        "model_versions",
+        "benchmark_runs",
+        "benchmark_results",
+        "phase_registry",
+        "phase_criteria",
+        "phase_test_runs",
+        "phase_validations",
+        "phase_releases",
+        "release_artifacts",
+        "release_history",
+    }
+    assert required <= tables
