@@ -30,14 +30,25 @@ SQLite. It does not infer that a listed program authorizes any testing.
   disabled. Publicly documented, authorized researcher-directory API endpoints
   could not be verified for this use. ARES does not scrape platform pages, use
   undocumented endpoints, or authenticate to a private program.
+- Each platform has a separate fail-closed connector. Discovering with no
+  enabled source reports the disabled sources and returns a non-zero exit code.
 - `invitation_valid` is always fail-closed for imported data. A local file cannot
   prove a valid invitation.
 - Feed refresh never deletes a program. Only a feed explicitly marked
   `complete_snapshot: true` can mark previously-listed entries `not_listed`;
   their historical data remains in the database.
-- Automatic synchronization at startup checks the saved interval (6 hours by
-  default). For periodic synchronization while ARES is idle, run
-  `ares sync --watch` or `ares start --watch-sync`. Stop with Ctrl+C.
+- `ares start` performs a synchronization immediately and remains running,
+  checking for the next scheduled cycle every minute (6 hours by default).
+  `ares start --once` performs the startup synchronization and exits.
+  `ares sync --watch` also starts an immediate synchronization before watching.
+  Stop a foreground watcher with Ctrl+C.
+- A failed attempt preserves existing program data and records its result and
+  attempt time. The watcher waits for the configured interval before retrying;
+  restarting ARES triggers a fresh startup attempt. Pausing suppresses automatic
+  startup and scheduled synchronization, but not an explicit `ares sync`.
+- Scope, exclusions, and access-rule changes are recorded as
+  `scope_changed` history entries and reported prominently after synchronization.
+  Always check the current official policy before acting on a program.
 - Synchronization reads local files only. It does not make outbound requests,
   even when ARES network mode is `direct` or `tor`.
 
@@ -102,6 +113,7 @@ ares sync config [--interval-hours HOURS]
 ares sync pause
 ares sync resume
 ares sync --watch [--interval-hours HOURS]
+ares start [--once]
 ```
 
 Synchronization defaults to six hours. The interval can be set from 1 to 168

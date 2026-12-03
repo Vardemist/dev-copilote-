@@ -2,8 +2,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-from ares.cli import main
+from ares.cli import build_parser, main
 from ares.discovery.connectors import platform_connectors
+from ares.discovery.models import FeedValidationError, parse_feed
 from ares.discovery.service import DiscoveryService
 from ares.storage import SCHEMA, Storage
 
@@ -72,6 +73,29 @@ def test_refresh_updates_changed_fields_but_preserves_missing_data(tmp_path: Pat
     assert program["description"] == "Updated description"
     assert json.loads(program["in_scope_json"]) == ["https://app.acme.example"]
     assert len(discovery.program_history(program["id"])) == 2
+
+
+def test_scope_changes_are_recorded_and_reported(tmp_path: Path, capsys):
+    database = Storage(tmp_path / "ares.db")
+    database.migrate()
+    feed_path = tmp_path / "programs.json"
+    _feed(feed_path, [_program()])
+    discovery = DiscoveryService(database)
+    source_id = discovery.register_local_feed(feed_path)
+    discovery.sync_all(source_id)
+
+    _feed(
+        feed_path,
+        [_program(in_scope=["https://new.acme.example"], access_conditions="New rules")],
+    )
+    result = discovery.sync_all(source_id)[0]
+
+    assert result.scope_changes == 1
+    assert discovery.program_history(1)[0]["change_type"] == "scope_changed"
+    from ares.cli import _print_sync_results
+
+    _print_sync_results([result])
+    assert "IMPORTANT:" in capsys.readouterr().out
 
 
 def test_invalid_refresh_preserves_last_good_program(tmp_path: Path):
@@ -165,6 +189,85 @@ def test_unverified_platform_connectors_are_disabled():
         "intigriti",
     }
     assert all(not connector.enabled for connector in connectors)
+    assert len({type(connector) for connector in connectors}) == 3
+
+
+def test_feed_deduplicates_external_ids_without_folding_url_paths():
+    feed = parse_feed(
+        [
+            _program(
+                external_id="same-id",
+                official_url="https://example.org/program/one",
+            ),
+            _program(
+                external_id="same-id",
+                official_url="https://example.org/program/two",
+            ),
+            _program(
+                external_id="upper",
+                official_url="https://example.org/Case",
+            ),
+            _program(
+                external_id="lower",
+                official_url="https://example.org/case",
+            ),
+        ],
+        source_name="test",
+        provenance="test",
+    )
+
+    assert len(feed.programs) == 3
+
+
+def test_program_storage_keeps_case_sensitive_url_paths_distinct(tmp_path: Path):
+    database = Storage(tmp_path / "ares.db")
+    database.migrate()
+    feed_path = tmp_path / "programs.json"
+    _feed(
+        feed_path,
+        [
+            _program(external_id="upper", official_url="https://example.org/Case"),
+            _program(external_id="lower", official_url="https://example.org/case"),
+        ],
+    )
+    discovery = DiscoveryService(database)
+    source_id = discovery.register_local_feed(feed_path)
+
+    result = discovery.sync_all(source_id)[0]
+
+    assert result.discovered == result.inserted == 2
+    assert len(discovery.search_programs("Acme")) == 2
+
+
+def test_url_with_password_only_is_rejected():
+    try:
+        parse_feed(
+            [_program(official_url="https://:password@example.org/program")],
+            source_name="test",
+            provenance="test",
+        )
+    except FeedValidationError as exc:
+        assert "without credentials" in str(exc)
+    else:
+        raise AssertionError("Credential-bearing URL was accepted")
+
+
+def test_refresh_matches_same_url_when_external_id_changes(tmp_path: Path):
+    database = Storage(tmp_path / "ares.db")
+    database.migrate()
+    feed_path = tmp_path / "programs.json"
+    _feed(feed_path, [_program(external_id="old-id")])
+    discovery = DiscoveryService(database)
+    source_id = discovery.register_local_feed(feed_path)
+    discovery.sync_all(source_id)
+
+    _feed(feed_path, [_program(external_id="new-id")])
+    result = discovery.sync_all(source_id)[0]
+
+    assert result.inserted == 0
+    assert result.updated == 1
+    assert len(discovery.search_programs("Acme")) == 1
+    assert discovery.search_programs("Acme")[0]["external_id"] == "new-id"
 
 
 def test_migration_preserves_existing_phase1_programs(tmp_path: Path):
@@ -179,7 +282,7 @@ def test_migration_preserves_existing_phase1_programs(tmp_path: Path):
 
     database = Storage(database_path)
 
-    assert database.migrate() == 2
+    assert database.migrate() == 3
     with database.connect() as connection:
         row = connection.execute(
             "SELECT name, visibility, program_key FROM programs"
@@ -208,6 +311,54 @@ def test_migration_preserves_existing_phase1_programs(tmp_path: Path):
     assert result.updated == 1
     assert len(discovery.search_programs("Existing")) == 1
 
+
+def test_failed_attempt_is_throttled_but_not_marked_successful(tmp_path: Path):
+    database = Storage(tmp_path / "ares.db")
+    database.migrate()
+    feed_path = tmp_path / "programs.json"
+    _feed(feed_path, [_program()])
+    discovery = DiscoveryService(database)
+    source_id = discovery.register_local_feed(feed_path)
+    feed_path.write_text("{invalid", encoding="utf-8")
+
+    result = discovery.sync_all(source_id)[0]
+
+    assert result.status == "failed"
+    config = discovery.config()
+    assert "last_attempt_at" in config
+    assert "last_successful_sync_at" not in config
+    assert discovery.run_if_due() == []
+    assert len(discovery.history()) == 1
+
+
+def test_startup_sync_is_immediate_and_respects_pause(tmp_path: Path):
+    database = Storage(tmp_path / "ares.db")
+    database.migrate()
+    feed_path = tmp_path / "programs.json"
+    _feed(feed_path, [_program()])
+    discovery = DiscoveryService(database)
+    discovery.register_local_feed(feed_path)
+    discovery.set_interval(168)
+    discovery.set_paused(True)
+
+    assert discovery.run_on_startup() == []
+    assert not discovery.history()
+
+    discovery.set_paused(False)
+    first = discovery.run_on_startup()
+    second = discovery.run_on_startup()
+
+    assert first[0].inserted == 1
+    assert second[0].status == "success"
+    assert sum(record["status"] == "success" for record in discovery.history()) == 2
+
+
+def test_start_command_defaults_to_running_scheduler_and_allows_one_shot():
+    parser = build_parser()
+
+    assert parser.parse_args(["start"]).watch_sync is True
+    assert parser.parse_args(["start", "--once"]).watch_sync is False
+
 def test_program_cli_discovers_lists_and_controls_sync(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setenv("ARES_HOME", str(tmp_path / "ares-home"))
     feed_path = tmp_path / "programs.json"
@@ -232,3 +383,13 @@ def test_program_cli_reports_failed_import(tmp_path: Path, monkeypatch, capsys):
 
     assert main(["programs", "discover", "--file", str(feed_path)]) == 1
     assert "failed" in capsys.readouterr().out
+
+
+def test_program_cli_does_not_report_disabled_sources_as_success(
+    tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ARES_HOME", str(tmp_path / "ares-home"))
+
+    assert main(["programs", "discover"]) == 1
+    output = capsys.readouterr().out
+    assert output.count(": disabled") == 3

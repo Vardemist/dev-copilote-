@@ -15,14 +15,60 @@ class ProgramConnector(Protocol):
     enabled: bool
     reason: str
 
+    def discover(self) -> FeedResult: ...
+
+
+class ConnectorDisabledError(RuntimeError):
+    """Raised when a source cannot be accessed under the current policy."""
+
 
 class DisabledPlatformConnector:
     """A deliberate placeholder when no public discovery API is verified."""
 
-    def __init__(self, name: str, reason: str, documentation_url: str) -> None:
-        self.name = name
+    name: str
+
+    def __init__(self, reason: str, documentation_url: str) -> None:
         self.reason = f"{reason} Documentation: {documentation_url}"
         self.enabled = False
+
+    def discover(self) -> FeedResult:
+        raise ConnectorDisabledError(f"{self.name} connector is disabled: {self.reason}")
+
+
+class HackerOneConnector(DisabledPlatformConnector):
+    name = "hackerone"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The official API documents authenticated customer/workflow resources, "
+            "not a public researcher program-directory endpoint. Public website "
+            "scraping is intentionally not implemented.",
+            "https://api.hackerone.com/",
+        )
+
+
+class BugcrowdConnector(DisabledPlatformConnector):
+    name = "bugcrowd"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The official API requires a provisioned account token and role-based "
+            "access. A public researcher-directory endpoint and its access rules "
+            "could not be verified, so no API requests are made.",
+            "https://docs.bugcrowd.com/api/getting-started/",
+        )
+
+
+class IntigritiConnector(DisabledPlatformConnector):
+    name = "intigriti"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Intigriti publishes a public program directory, but no official public "
+            "export API or automated access policy could be verified. The connector "
+            "remains disabled; no website scraping is performed.",
+            "https://www.intigriti.com/researchers/bug-bounty-programs",
+        )
 
 
 class LocalJsonConnector:
@@ -57,26 +103,9 @@ class LocalJsonConnector:
         )
 
 
-def platform_connectors() -> tuple[DisabledPlatformConnector, ...]:
+def platform_connectors() -> tuple[ProgramConnector, ...]:
     return (
-        DisabledPlatformConnector(
-            "hackerone",
-            "The official API documents authenticated customer/workflow resources, "
-            "not a public researcher program-directory endpoint. Public website "
-            "scraping is intentionally not implemented.",
-            "https://api.hackerone.com/",
-        ),
-        DisabledPlatformConnector(
-            "bugcrowd",
-            "The official API requires a provisioned account token and role-based "
-            "access. A public researcher-directory endpoint and its access rules "
-            "could not be verified, so no API requests are made.",
-            "https://docs.bugcrowd.com/api/getting-started/",
-        ),
-        DisabledPlatformConnector(
-            "intigriti",
-            "No official public program-discovery API endpoint could be verified. "
-            "The connector remains disabled; no website scraping is performed.",
-            "https://www.intigriti.com/researchers/bug-bounty-programs",
-        ),
+        HackerOneConnector(),
+        BugcrowdConnector(),
+        IntigritiConnector(),
     )

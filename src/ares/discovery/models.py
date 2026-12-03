@@ -135,11 +135,32 @@ def parse_feed(payload: object, *, source_name: str, provenance: str) -> FeedRes
         )
 
     by_identity: dict[str, Program] = {}
+    by_external_id: dict[tuple[str, str], str] = {}
     for raw in raw_programs:
         program = Program.from_mapping(raw, provenance=provenance)
-        by_identity.setdefault(program.identity_key, program)
+        identity = program.identity_key
+        external_identity = (
+            (program.platform, program.external_id.casefold())
+            if program.external_id is not None
+            else None
+        )
+        existing_identity = (
+            by_identity.get(identity)
+            or (
+                by_identity.get(by_external_id[external_identity])
+                if external_identity in by_external_id
+                else None
+            )
+        )
+        if existing_identity is None:
+            by_identity[identity] = program
+            existing_identity = program
+        else:
+            by_identity.setdefault(identity, existing_identity)
+        if external_identity is not None:
+            by_external_id[external_identity] = existing_identity.identity_key
     return FeedResult(
-        programs=tuple(by_identity.values()),
+        programs=tuple(dict.fromkeys(by_identity.values())),
         source_name=source_name,
         provenance=provenance,
         complete_snapshot=complete_snapshot,
@@ -200,7 +221,12 @@ def _optional_visibility(value: object) -> str | None:
 
 def _validate_https_url(value: str) -> str:
     parsed = urlsplit(value)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise FeedValidationError("official_url must be an HTTPS URL without credentials")
     if parsed.port not in (None, 443):
         raise FeedValidationError("official_url must use the standard HTTPS port")
@@ -210,5 +236,6 @@ def _validate_https_url(value: str) -> str:
 def _canonical_url(value: str) -> str:
     parsed = urlsplit(value)
     host = parsed.hostname.lower() if parsed.hostname else ""
-    path = re.sub(r"/+$", "", parsed.path).casefold()
-    return f"{host}{path}"
+    netloc = f"[{host}]" if ":" in host else host
+    path = re.sub(r"/+$", "", parsed.path)
+    return urlunsplit(("", netloc, path, parsed.query, ""))

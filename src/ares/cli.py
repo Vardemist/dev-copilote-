@@ -24,12 +24,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    start = subparsers.add_parser("start", help="Initialize ARES")
-    start.add_argument(
-        "--watch-sync",
-        action="store_true",
-        help="Keep running and synchronize local feeds on the configured schedule",
+    start = subparsers.add_parser(
+        "start", help="Start ARES with automatic program synchronization"
     )
+    start_sync = start.add_mutually_exclusive_group()
+    start_sync.add_argument(
+        "--watch-sync", dest="watch_sync", action="store_true",
+        help="Run the startup sync and keep synchronizing on schedule (default)",
+    )
+    start_sync.add_argument(
+        "--once", dest="watch_sync", action="store_false",
+        help="Initialize and perform one startup synchronization, then exit",
+    )
+    start.set_defaults(watch_sync=True)
     subparsers.add_parser("status", help="Show local status")
     subparsers.add_parser("doctor", help="Verify the installation")
 
@@ -96,8 +103,8 @@ def main(argv: list[str] | None = None) -> int:
         storage.audit(tool="cli", result="started")
         service = DiscoveryService(storage)
         if args.watch_sync:
-            return _watch_sync(service)
-        return int(not _print_sync_results(service.run_if_due()))
+            return _watch_sync(service, logger)
+        return int(not _print_sync_results(service.run_on_startup()))
 
     if args.command == "status":
         ollama = OllamaClient(settings.ollama_url, settings.ollama_model)
@@ -196,7 +203,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"{record['started_at']} {record['source_name']} "
                     f"{record['status']} discovered={record['discovered']} "
                     f"new={record['inserted']} updated={record['updated']} "
-                    f"unchanged={record['unchanged']}"
+                    f"unchanged={record['unchanged']} "
+                    f"scope_changes={record['scope_changes']}"
                     + (f" error={record['error']}" if record["error"] else "")
                 )
             return 0
@@ -216,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.watch:
             if args.interval_hours is not None:
                 service.set_interval(args.interval_hours)
-            return _watch_sync(service)
+            return _watch_sync(service, logger)
         return int(not _print_sync_results(service.sync_all()))
 
     return 2
@@ -231,9 +239,18 @@ def _print_sync_results(results: Sequence[SyncResult]) -> bool:
             f"{result.source_name}: {result.status} "
             f"discovered={result.discovered} new={result.inserted} "
             f"updated={result.updated} unchanged={result.unchanged}"
+            f" scope_changes={result.scope_changes}"
             + (f" error={result.error}" if result.error else "")
         )
-    return all(result.status != "failed" for result in results)
+        if result.scope_changes:
+            print(
+                f"IMPORTANT: {result.scope_changes} program scope/rule change(s) "
+                "detected; re-check the current official policy before any activity."
+            )
+    return (
+        any(result.status == "success" for result in results)
+        and not any(result.status == "failed" for result in results)
+    )
 
 
 def _print_programs(records: Sequence[sqlite3.Row]) -> None:
@@ -248,16 +265,28 @@ def _print_programs(records: Sequence[sqlite3.Row]) -> None:
         )
 
 
-def _watch_sync(service: DiscoveryService) -> int:
+def _watch_sync(service: DiscoveryService, logger: Logger) -> int:
     config = service.config()
     interval = int(config["interval_hours"])
     print(f"Automatic sync watcher active; interval={interval}h. Press Ctrl+C to stop.")
     try:
+        try:
+            _print_sync_results(service.run_on_startup())
+        except SyncAlreadyRunning:
+            print("Synchronization already active; startup cycle was skipped")
+        except (OSError, sqlite3.Error) as exc:
+            logger.error("Startup synchronization failed: %s", exc)
+            print(f"Startup synchronization failed: {exc}", file=sys.stderr)
         while True:
             try:
-                _print_sync_results(service.run_if_due())
+                results = service.run_if_due()
+                if results:
+                    _print_sync_results(results)
             except SyncAlreadyRunning:
                 print("Synchronization already active; this cycle was skipped")
+            except (OSError, sqlite3.Error) as exc:
+                logger.error("Scheduled synchronization failed: %s", exc)
+                print(f"Scheduled synchronization failed: {exc}", file=sys.stderr)
             time.sleep(min(interval * 3600, 60))
     except KeyboardInterrupt:
         print("Synchronization watcher stopped")

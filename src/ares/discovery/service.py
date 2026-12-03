@@ -33,6 +33,7 @@ class SyncResult:
     inserted: int = 0
     updated: int = 0
     unchanged: int = 0
+    scope_changes: int = 0
     error: str | None = None
 
 
@@ -70,40 +71,52 @@ class DiscoveryService:
 
     def sync_all(self, source_id: int | None = None) -> list[SyncResult]:
         with self._sync_lock():
-            sources = self.list_sources()
-            if source_id is not None:
-                sources = [row for row in sources if row["id"] == source_id]
-                if not sources:
-                    raise ValueError(f"Unknown discovery source id: {source_id}")
+            try:
+                sources = self.list_sources()
+                if source_id is not None:
+                    sources = [row for row in sources if row["id"] == source_id]
+                    if not sources:
+                        raise ValueError(f"Unknown discovery source id: {source_id}")
 
-            results: list[SyncResult] = []
-            for source in sources:
-                if not source["enabled"]:
-                    continue
-                connector = LocalJsonConnector(
-                    Path(source["source_uri"]), source["name"]
-                )
-                results.append(self._sync_local_source(source, connector))
-
-            if source_id is None:
-                for connector in platform_connectors():
-                    results.append(
-                        self._record_disabled_connector(connector.name, connector.reason)
+                results: list[SyncResult] = []
+                for source in sources:
+                    if not source["enabled"]:
+                        continue
+                    connector = LocalJsonConnector(
+                        Path(source["source_uri"]), source["name"]
                     )
+                    results.append(self._sync_local_source(source, connector))
 
-            if any(result.status == "success" for result in results):
-                self._set_config("last_successful_sync_at", now_utc())
-            return results
+                if source_id is None:
+                    for connector in platform_connectors():
+                        results.append(
+                            self._record_disabled_connector(
+                                connector.name, connector.reason
+                            )
+                        )
+
+                if any(result.status == "success" for result in results):
+                    self._set_config("last_successful_sync_at", now_utc())
+                return results
+            finally:
+                self._set_config("last_attempt_at", now_utc())
+
+    def run_on_startup(self) -> list[SyncResult]:
+        if self.config()["paused"] == "true":
+            return []
+        return self.sync_all()
 
     def run_if_due(self) -> list[SyncResult]:
         config = self.config()
         if config["paused"] == "true":
             return []
-        last_success = config.get("last_successful_sync_at")
+        last_attempt = config.get(
+            "last_attempt_at", config.get("last_successful_sync_at")
+        )
         interval = int(config.get("interval_hours", DEFAULT_INTERVAL_HOURS))
-        if last_success:
+        if last_attempt:
             try:
-                last = datetime.fromisoformat(last_success)
+                last = datetime.fromisoformat(last_attempt)
             except ValueError:
                 last = datetime.min.replace(tzinfo=timezone.utc)
             if last.tzinfo is None:
@@ -134,6 +147,11 @@ class DiscoveryService:
             **(
                 {"last_successful_sync_at": values["last_successful_sync_at"]}
                 if "last_successful_sync_at" in values
+                else {}
+            ),
+            **(
+                {"last_attempt_at": values["last_attempt_at"]}
+                if "last_attempt_at" in values
                 else {}
             ),
         }
@@ -225,7 +243,8 @@ class DiscoveryService:
             with self.storage.connect() as connection:
                 connection.execute(
                     "UPDATE sync_runs SET completed_at=?, status='success', "
-                    "discovered=?, inserted=?, updated=?, unchanged=? WHERE id=?",
+                    "discovered=?, inserted=?, updated=?, unchanged=?, "
+                    "scope_changes=? WHERE id=?",
                     (completed, len(feed.programs), *counts, run_id),
                 )
                 connection.execute(
@@ -242,6 +261,7 @@ class DiscoveryService:
                 inserted=counts[0],
                 updated=counts[1],
                 unchanged=counts[2],
+                scope_changes=counts[3],
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             completed = now_utc()
@@ -261,8 +281,10 @@ class DiscoveryService:
                 source_name=source["name"], status="failed", error=error
             )
 
-    def _apply_feed(self, feed: FeedResult, *, source_id: int) -> tuple[int, int, int]:
-        inserted = updated = unchanged = 0
+    def _apply_feed(
+        self, feed: FeedResult, *, source_id: int
+    ) -> tuple[int, int, int, int]:
+        inserted = updated = unchanged = scope_changes = 0
         fetched_at = now_utc()
         with self.storage.connect() as connection:
             seen_program_ids: set[int] = set()
@@ -279,6 +301,9 @@ class DiscoveryService:
                     inserted += 1
                 elif result == "updated":
                     updated += 1
+                elif result == "scope_changed":
+                    updated += 1
+                    scope_changes += 1
                 else:
                     unchanged += 1
             if feed.complete_snapshot:
@@ -289,7 +314,7 @@ class DiscoveryService:
                     provenance=feed.provenance,
                     changed_at=fetched_at,
                 )
-        return inserted, updated, unchanged
+        return inserted, updated, unchanged, scope_changes
 
     def _record_disabled_connector(self, name: str, reason: str) -> SyncResult:
         timestamp = now_utc()
@@ -370,8 +395,8 @@ def _upsert_program(
         "SELECT * FROM programs WHERE program_key = ? OR "
         "(platform=? COLLATE NOCASE AND external_id=? COLLATE NOCASE "
         "AND external_id IS NOT NULL) OR "
-        "(platform=? COLLATE NOCASE AND external_id IS NULL AND "
-        "lower(rtrim(policy_url, '/'))=lower(rtrim(?, '/'))) "
+        "(platform=? COLLATE NOCASE AND "
+        "rtrim(policy_url, '/')=rtrim(?, '/')) "
         "ORDER BY CASE WHEN program_key=? THEN 0 ELSE 1 END LIMIT 1",
         (
             program.identity_key,
@@ -410,6 +435,10 @@ def _upsert_program(
                 merged[key] = value
         if old["status"] == "not_listed" and incoming["status"] is None:
             merged["status"] = "unknown"
+        scope_changed = any(
+            incoming[key] is not None and incoming[key] != old_snapshot[key]
+            for key in ("in_scope", "out_of_scope", "access_conditions")
+        )
         program_id = int(old["id"])
         connection.execute(
             "UPDATE programs SET name=?, platform=?, policy_url=?, invitation_valid=?, "
@@ -421,12 +450,14 @@ def _upsert_program(
             "last_successful_sync_at=? WHERE id=?",
             _update_values(merged, fetched_at, program.identity_key, program_id),
         )
+        changed = _snapshot_json(merged) != _snapshot_json(old_snapshot)
         result = (
-            "updated"
-            if _snapshot_json(merged) != _snapshot_json(old_snapshot)
+            "scope_changed"
+            if changed and scope_changed
+            else "updated" if changed
             else "unchanged"
         )
-        change_type = "updated"
+        change_type = result
 
     if result != "unchanged":
         connection.execute(

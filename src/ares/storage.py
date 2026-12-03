@@ -143,6 +143,9 @@ class Storage:
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version < 2:
                 _migrate_to_v2(connection)
+                version = 2
+            if version < 3:
+                _migrate_to_v3(connection)
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -281,3 +284,14 @@ def _migrate_to_v2(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute("PRAGMA user_version = 2")
+
+
+def _migrate_to_v3(connection: sqlite3.Connection) -> None:
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(sync_runs)")
+    }
+    if "scope_changes" not in columns:
+        connection.execute(
+            "ALTER TABLE sync_runs ADD COLUMN scope_changes INTEGER NOT NULL DEFAULT 0"
+        )
+    connection.execute("PRAGMA user_version = 3")
