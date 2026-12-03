@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import subprocess
 import sys
 import time
 from logging import Logger
@@ -15,6 +16,7 @@ from .discovery import DiscoveryService
 from .discovery.service import SyncAlreadyRunning, SyncResult
 from .logging import configure_logging
 from .storage import Storage
+from .update import UpdateError, UpdateManager
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,6 +80,25 @@ def build_parser() -> argparse.ArgumentParser:
     sync_config.add_argument("--interval-hours", type=int)
     sync_sub.add_parser("pause", help="Pause automatic synchronization")
     sync_sub.add_parser("resume", help="Resume automatic synchronization")
+
+    update = subparsers.add_parser("update", help="Check and manage ARES updates")
+    update_sub = update.add_subparsers(dest="update_command", required=True)
+    update_sub.add_parser("check", help="Check the official GitHub Releases source")
+    update_sub.add_parser("status", help="Show update and component status")
+    update_sub.add_parser("download", help="Download and verify the latest release")
+    install = update_sub.add_parser("install", help="Install a verified staged release")
+    install.add_argument(
+        "--yes", action="store_true", help="Confirm installation without prompting"
+    )
+    update_sub.add_parser("history", help="Show update history")
+    rollback = update_sub.add_parser("rollback", help="Restore the previous signed version")
+    rollback.add_argument(
+        "--yes", action="store_true", help="Confirm rollback without prompting"
+    )
+    update_config = update_sub.add_parser("config", help="Show or set update configuration")
+    update_config.add_argument("--interval-hours", type=int)
+    update_config.add_argument("--auto-check", choices=["enable", "disable"])
+    update_config.add_argument("--auto-install", choices=["enable", "disable"])
     return parser
 
 
@@ -102,8 +123,13 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("ARES started")
         storage.audit(tool="cli", result="started")
         service = DiscoveryService(storage)
+        updater = UpdateManager(storage, settings.home / "cache")
         if args.watch_sync:
-            return _watch_sync(service, logger)
+            return _watch_sync(service, logger, updater)
+        update_result = updater.run_on_startup()
+        _print_update_result(update_result)
+        if update_result and update_result.available and updater.config()["auto_install"] == "true":
+            print("Automatic installation was enabled; check update history and restart if successful.")
         return int(not _print_sync_results(service.run_on_startup()))
 
     if args.command == "status":
@@ -227,6 +253,64 @@ def main(argv: list[str] | None = None) -> int:
             return _watch_sync(service, logger)
         return int(not _print_sync_results(service.sync_all()))
 
+    if args.command == "update":
+        updater = UpdateManager(storage, settings.home / "cache")
+        try:
+            if args.update_command == "check":
+                result = updater.check()
+                _print_update_result(result)
+                return int(result.status == "failed")
+            if args.update_command == "status":
+                print(json.dumps(updater.status(), indent=2, ensure_ascii=False))
+                return 0
+            if args.update_command == "download":
+                path = updater.download()
+                print(f"Downloaded and verified update: {path}")
+                print("Verified using the GitHub release digest and repository attestation.")
+                return 0
+            if args.update_command == "install":
+                if not _confirm_action("Install the verified ARES update?", args.yes):
+                    print("Installation cancelled")
+                    return 1
+                version = updater.install(confirmed=True)
+                print(f"ARES {version} installed. Restart ARES to use the new version.")
+                return 0
+            if args.update_command == "history":
+                for row in updater.history():
+                    print(
+                        f"{row['timestamp']} {row['action']} {row['status']} "
+                        f"{row['current_version']} -> {row['target_version'] or '-'}"
+                        + (f" error={row['error']}" if row["error"] else "")
+                    )
+                return 0
+            if args.update_command == "rollback":
+                if not _confirm_action("Roll back to the previous verified ARES version?", args.yes):
+                    print("Rollback cancelled")
+                    return 1
+                version = updater.rollback(confirmed=True)
+                print(f"ARES rolled back to {version}. Restart ARES to use it.")
+                return 0
+            if args.update_command == "config":
+                updater.set_config(
+                    interval_hours=args.interval_hours,
+                    auto_check=(
+                        args.auto_check == "enable"
+                        if args.auto_check is not None
+                        else None
+                    ),
+                    auto_install=(
+                        args.auto_install == "enable"
+                        if args.auto_install is not None
+                        else None
+                    ),
+                )
+                print(updater.config())
+                return 0
+        except (OSError, ValueError, UpdateError, subprocess.SubprocessError) as exc:
+            print(f"Update error: {exc}", file=sys.stderr)
+            logger.error("Update operation failed: %s", exc)
+            return 1
+
     return 2
 
 
@@ -265,11 +349,29 @@ def _print_programs(records: Sequence[sqlite3.Row]) -> None:
         )
 
 
-def _watch_sync(service: DiscoveryService, logger: Logger) -> int:
+def _watch_sync(
+    service: DiscoveryService, logger: Logger, updater: UpdateManager | None = None
+) -> int:
     config = service.config()
     interval = int(config["interval_hours"])
     print(f"Automatic sync watcher active; interval={interval}h. Press Ctrl+C to stop.")
     try:
+        if updater is not None:
+            try:
+                update_result = updater.run_on_startup()
+                _print_update_result(update_result)
+                if (
+                    update_result
+                    and update_result.available
+                    and updater.config()["auto_install"] == "true"
+                ):
+                    print(
+                        "Automatic installation was enabled; check update history "
+                        "and restart if successful."
+                    )
+            except (OSError, ValueError, UpdateError, subprocess.SubprocessError) as exc:
+                logger.error("Startup update check failed: %s", exc)
+                print(f"Startup update check failed: {exc}", file=sys.stderr)
         try:
             _print_sync_results(service.run_on_startup())
         except SyncAlreadyRunning:
@@ -278,6 +380,22 @@ def _watch_sync(service: DiscoveryService, logger: Logger) -> int:
             logger.error("Startup synchronization failed: %s", exc)
             print(f"Startup synchronization failed: {exc}", file=sys.stderr)
         while True:
+            if updater is not None:
+                try:
+                    update_result = updater.run_if_due()
+                    if update_result is not None:
+                        _print_update_result(update_result)
+                        if (
+                            update_result.available
+                            and updater.config()["auto_install"] == "true"
+                        ):
+                            print(
+                                "Automatic installation was enabled; check update "
+                                "history and restart if successful."
+                            )
+                except (OSError, ValueError, UpdateError, subprocess.SubprocessError) as exc:
+                    logger.error("Scheduled update check failed: %s", exc)
+                    print(f"Scheduled update check failed: {exc}", file=sys.stderr)
             try:
                 results = service.run_if_due()
                 if results:
@@ -291,6 +409,35 @@ def _watch_sync(service: DiscoveryService, logger: Logger) -> int:
     except KeyboardInterrupt:
         print("Synchronization watcher stopped")
         return 0
+
+
+def _print_update_result(result: object | None) -> None:
+    if result is None:
+        return
+    status = getattr(result, "status", "unknown")
+    latest = getattr(result, "latest_version", None)
+    message = getattr(result, "message", None)
+    print(f"Update check: {status}; current={getattr(result, 'current_version', 'unknown')}")
+    if latest:
+        print(f"Latest version: {latest}")
+    if message:
+        print(message)
+    changelog = getattr(result, "changelog", None)
+    if status == "available" and changelog:
+        print("Release notes:")
+        print(changelog)
+    component_updates = getattr(result, "component_updates", None)
+    for name, message in (component_updates or {}).items():
+        print(f"Component {name}: {message}")
+
+
+def _confirm_action(prompt: str, confirmed: bool) -> bool:
+    if confirmed:
+        return True
+    if not sys.stdin.isatty():
+        raise UpdateError("Confirmation required; rerun with --yes to confirm explicitly")
+    answer = input(f"{prompt} [y/N] ").strip().lower()
+    return answer in {"y", "yes"}
 
 
 if __name__ == "__main__":

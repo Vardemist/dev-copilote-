@@ -126,6 +126,53 @@ Official documentation reviewed:
 - [Bugcrowd API authentication and usage](https://docs.bugcrowd.com/api/getting-started/)
 - [Intigriti researcher program directory](https://www.intigriti.com/researchers/bug-bounty-programs)
 
+## ARES update manager
+
+ARES checks the official repository's stable GitHub Releases on `ares start`
+and every 24 hours by default. Change the interval with
+`ares update config --interval-hours HOURS`. Checks can be disabled; automatic
+installation is disabled unless explicitly enabled. Qwen models are never
+replaced automatically.
+
+```text
+ares update check
+ares update status
+ares update download
+ares update install
+ares update history
+ares update rollback
+ares update config
+ares update config --auto-check disable
+ares update config --auto-install enable
+```
+
+Downloads are limited to a compatible ARES wheel published as a GitHub Release.
+ARES checks the SHA-256 digest returned by GitHub and requires the official
+GitHub CLI (`gh`) to verify the wheel's cryptographic provenance against this
+repository and the release tag. The wheel is checked for package/version,
+Python/platform compatibility, dependencies, and unsafe archive paths before
+installation. Missing digests, absent/invalid attestations, incompatible wheels,
+missing dependencies, or an unavailable `gh` executable stop the operation.
+There is no fallback to unsigned files or unverified sources.
+
+Installation requires an explicitly staged, attested update and a database
+backup. `ares update install` asks for confirmation unless `--yes` is supplied.
+Automatic installation can only be enabled explicitly; it follows the same
+verification and backup checks. Previous-version rollback is available only if
+the currently installed version also has a compatible signed wheel in an
+official GitHub Release. Rollback preserves current database data; the
+pre-install database backup is retained for manual recovery and is not restored
+automatically, to avoid overwriting data created since the update.
+
+The configured repository currently has no published GitHub Release, so no
+version is presently available to download or install. Component status reports
+the Python dependencies, GitHub CLI, database schema, bundled modules, and local
+Qwen model policy. Newer PyPI dependency or GitHub CLI versions are reported but
+not installed automatically; update those with their official package manager.
+Database migrations run through ARES on startup and are recorded by the schema
+version. Qwen remains local and unchanged; check or replace it manually only
+after verifying available disk space and compatibility.
+
 ## Development setup
 
 Requires Python 3.13 or newer.
@@ -167,4 +214,11 @@ ares sync config --interval-hours 6
 ares sync pause
 ares sync resume
 ares sync --watch
+ares update check
+ares update status
+ares update download
+ares update install
+ares update history
+ares update rollback
+ares update config
 ```

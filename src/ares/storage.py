@@ -146,6 +146,9 @@ class Storage:
                 version = 2
             if version < 3:
                 _migrate_to_v3(connection)
+                version = 3
+            if version < 4:
+                _migrate_to_v4(connection)
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -295,3 +298,28 @@ def _migrate_to_v3(connection: sqlite3.Connection) -> None:
             "ALTER TABLE sync_runs ADD COLUMN scope_changes INTEGER NOT NULL DEFAULT 0"
         )
     connection.execute("PRAGMA user_version = 3")
+
+
+def _migrate_to_v4(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS update_history (
+            id INTEGER PRIMARY KEY,
+            timestamp TEXT NOT NULL,
+            action TEXT NOT NULL,
+            current_version TEXT NOT NULL,
+            target_version TEXT,
+            status TEXT NOT NULL,
+            release_url TEXT,
+            changelog TEXT,
+            asset_name TEXT,
+            asset_path TEXT,
+            digest TEXT,
+            backup_path TEXT,
+            error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_update_history_timestamp
+            ON update_history(timestamp);
+        """
+    )
+    connection.execute("PRAGMA user_version = 4")
