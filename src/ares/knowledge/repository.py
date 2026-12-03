@@ -1,0 +1,517 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Iterable
+
+from ..storage import Storage
+from .models import KnowledgeDocument, KnowledgeSourceDefinition, QuarantinedDocument
+from .processor import normalized_content_hash
+
+
+_SNAPSHOT_COLUMNS = (
+    "source_id",
+    "external_id",
+    "document_type",
+    "title",
+    "description",
+    "text",
+    "canonical_url",
+    "publication_at",
+    "modified_at",
+    "retrieved_at",
+    "license",
+    "content_hash",
+    "confidence",
+    "verification_status",
+    "last_verified_at",
+    "schema_version",
+    "metadata_json",
+    "obsolete",
+)
+
+
+class KnowledgeRepository:
+    def __init__(self, storage: Storage) -> None:
+        self.storage = storage
+
+    def ensure_sources(
+        self, definitions: Iterable[KnowledgeSourceDefinition]
+    ) -> list[dict[str, Any]]:
+        for definition in definitions:
+            with self.storage.connect() as connection:
+                connection.execute(
+                    "INSERT INTO knowledge_sources("
+                    "name, source_type, source_uri, license, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(name, source_uri) DO UPDATE SET "
+                    "source_type=excluded.source_type, "
+                    "license=COALESCE(excluded.license, knowledge_sources.license), "
+                    "updated_at=excluded.updated_at",
+                    (
+                        definition.name,
+                        definition.source_type,
+                        definition.source_uri,
+                        definition.license,
+                        _now(),
+                        _now(),
+                    ),
+                )
+        return self.list_sources()
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        with self.storage.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM knowledge_sources ORDER BY name"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def source(self, name: str) -> dict[str, Any] | None:
+        with self.storage.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM knowledge_sources WHERE name = ? COLLATE NOCASE",
+                (name,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_source_enabled(self, name: str, enabled: bool) -> None:
+        with self.storage.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE knowledge_sources SET enabled = ?, updated_at = ? "
+                "WHERE name = ? COLLATE NOCASE",
+                (int(enabled), _now(), name),
+            )
+        if cursor.rowcount == 0:
+            raise ValueError(f"Unknown knowledge source: {name}")
+
+    def candidate_cve_ids(self, source_name: str, limit: int) -> list[str]:
+        with self.storage.connect() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT d.external_id FROM knowledge_documents d "
+                "JOIN knowledge_sources s ON s.id = d.source_id "
+                "WHERE s.name = ? COLLATE NOCASE AND d.document_type = 'cve' "
+                "AND d.external_id IS NOT NULL AND d.obsolete = 0 "
+                "ORDER BY d.external_id LIMIT ?",
+                (source_name, limit),
+            ).fetchall()
+        return [str(row["external_id"]) for row in rows]
+
+    def start_run(self, source_id: int, source_name: str) -> int:
+        with self.storage.connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO knowledge_collection_runs("
+                "source_id, source_name, started_at, status"
+                ") VALUES (?, ?, ?, 'running')",
+                (source_id, source_name, _now()),
+            )
+        return int(cursor.lastrowid)
+
+    def finish_run(
+        self,
+        run_id: int,
+        source_id: int,
+        *,
+        status: str,
+        retrieved: int = 0,
+        inserted: int = 0,
+        updated: int = 0,
+        unchanged: int = 0,
+        quarantined: int = 0,
+        error: str | None = None,
+    ) -> None:
+        completed_at = _now()
+        with self.storage.connect() as connection:
+            connection.execute(
+                "UPDATE knowledge_collection_runs SET completed_at = ?, status = ?, "
+                "retrieved = ?, inserted = ?, updated = ?, unchanged = ?, "
+                "quarantined = ?, error = ? WHERE id = ?",
+                (
+                    completed_at,
+                    status,
+                    retrieved,
+                    inserted,
+                    updated,
+                    unchanged,
+                    quarantined,
+                    error[:2_000] if error else None,
+                    run_id,
+                ),
+            )
+            connection.execute(
+                "UPDATE knowledge_sources SET last_attempt_at = ?, last_status = ?, "
+                "last_error = ?, last_success_at = CASE WHEN ? = 'success' "
+                "THEN ? ELSE last_success_at END, updated_at = ? WHERE id = ?",
+                (
+                    completed_at,
+                    status,
+                    error[:2_000] if error else None,
+                    status,
+                    completed_at,
+                    completed_at,
+                    source_id,
+                ),
+            )
+
+    def upsert(self, document: KnowledgeDocument) -> str:
+        with self.storage.connect() as connection:
+            current = connection.execute(
+                "SELECT * FROM knowledge_documents "
+                "WHERE source_id = ? AND external_id = ? "
+                "ORDER BY id LIMIT 1",
+                (document.source_id, document.external_id),
+            ).fetchone()
+            if current is None:
+                cursor = connection.execute(
+                    "INSERT INTO knowledge_documents("
+                    "source_id, external_id, title, text, publication_at, retrieved_at, "
+                    "version, license, fingerprint, origin_uri, metadata_json, obsolete, "
+                    "created_at, updated_at, document_type, description, canonical_url, "
+                    "modified_at, content_hash, confidence, verification_status, "
+                    "last_verified_at, schema_version"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, "
+                    "?, ?, ?, NULL, 1)",
+                    self._document_values(document, _now(), _identity_fingerprint(document)),
+                )
+                inserted = connection.execute(
+                    "SELECT * FROM knowledge_documents WHERE id = ?",
+                    (cursor.lastrowid,),
+                ).fetchone()
+                self._record_version(connection, inserted, "initial collection")
+                return "inserted"
+
+            if current["content_hash"] == document.content_hash:
+                connection.execute(
+                    "UPDATE knowledge_documents SET retrieved_at = ?, "
+                    "verification_status = ?, updated_at = ? WHERE id = ?",
+                    (
+                        document.collected_at,
+                        document.verification_status,
+                        _now(),
+                        current["id"],
+                    ),
+                )
+                return "unchanged"
+
+            connection.execute(
+                "UPDATE knowledge_documents SET title = ?, text = ?, publication_at = ?, "
+                "retrieved_at = ?, version = ?, license = ?, fingerprint = ?, "
+                "origin_uri = ?, metadata_json = ?, obsolete = 0, updated_at = ?, "
+                "document_type = ?, description = ?, canonical_url = ?, modified_at = ?, "
+                "content_hash = ?, confidence = ?, verification_status = ?, "
+                "last_verified_at = NULL, schema_version = 1 WHERE id = ?",
+                (
+                    document.title,
+                    document.content,
+                    document.published_at,
+                    document.collected_at,
+                    _metadata_version(document.metadata),
+                    document.license,
+                    _identity_fingerprint(document),
+                    document.canonical_url,
+                    _metadata_json(document.metadata),
+                    _now(),
+                    document.document_type,
+                    document.description,
+                    document.canonical_url,
+                    document.modified_at,
+                    document.content_hash,
+                    document.confidence,
+                    document.verification_status,
+                    current["id"],
+                ),
+            )
+            updated = connection.execute(
+                "SELECT * FROM knowledge_documents WHERE id = ?",
+                (current["id"],),
+            ).fetchone()
+            self._record_version(connection, updated, "source content changed")
+            return "updated"
+
+    def _document_values(
+        self, document: KnowledgeDocument, now: str, fingerprint: str
+    ) -> tuple[object, ...]:
+        return (
+            document.source_id,
+            document.external_id,
+            document.title,
+            document.content,
+            document.published_at,
+            document.collected_at,
+            _metadata_version(document.metadata),
+            document.license,
+            fingerprint,
+            document.canonical_url,
+            _metadata_json(document.metadata),
+            now,
+            now,
+            document.document_type,
+            document.description,
+            document.canonical_url,
+            document.modified_at,
+            document.content_hash,
+            document.confidence,
+            document.verification_status,
+        )
+
+    def _record_version(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+        change_reason: str,
+    ) -> None:
+        next_version = int(
+            connection.execute(
+                "SELECT COALESCE(MAX(version_number), 0) + 1 "
+                "FROM knowledge_document_versions WHERE document_id = ?",
+                (row["id"],),
+            ).fetchone()[0]
+        )
+        snapshot = {key: row[key] for key in _SNAPSHOT_COLUMNS}
+        connection.execute(
+            "INSERT INTO knowledge_document_versions("
+            "document_id, version_number, content_hash, snapshot_json, recorded_at, "
+            "change_reason) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                next_version,
+                row["content_hash"] or row["fingerprint"],
+                json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+                row["updated_at"],
+                change_reason,
+            ),
+        )
+
+    def record_quarantine(self, item: QuarantinedDocument) -> int:
+        with self.storage.connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO knowledge_quarantine("
+                "source_id, external_id, origin_uri, payload_hash, raw_payload, reason, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    item.source_id,
+                    item.external_id,
+                    item.origin_uri,
+                    item.payload_hash,
+                    item.raw_payload,
+                    item.reason,
+                    _now(),
+                ),
+            )
+        return int(cursor.lastrowid)
+
+    def mark_missing_obsolete(
+        self, source_id: int, seen_external_ids: set[str]
+    ) -> int:
+        changed_at = _now()
+        count = 0
+        with self.storage.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM knowledge_documents WHERE source_id = ? AND obsolete = 0",
+                (source_id,),
+            ).fetchall()
+            for row in rows:
+                if row["external_id"] in seen_external_ids:
+                    continue
+                connection.execute(
+                    "UPDATE knowledge_documents SET obsolete = 1, updated_at = ? "
+                    "WHERE id = ?",
+                    (changed_at, row["id"]),
+                )
+                updated = connection.execute(
+                    "SELECT * FROM knowledge_documents WHERE id = ?",
+                    (row["id"],),
+                ).fetchone()
+                self._record_version(connection, updated, "removed from complete source snapshot")
+                count += 1
+        return count
+
+    def search(
+        self,
+        query: str = "",
+        *,
+        source: str | None = None,
+        document_type: str | None = None,
+        published_after: str | None = None,
+        published_before: str | None = None,
+        minimum_confidence: float | None = None,
+        verification_status: str | None = None,
+        include_obsolete: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 1_000:
+            raise ValueError("Search limit must be between 1 and 1000")
+        conditions: list[str] = []
+        parameters: list[object] = []
+        if query.strip():
+            pattern = f"%{query.strip()}%"
+            conditions.append(
+                "(d.external_id LIKE ? COLLATE NOCASE OR d.title LIKE ? COLLATE NOCASE "
+                "OR d.description LIKE ? COLLATE NOCASE OR d.text LIKE ? COLLATE NOCASE "
+                "OR d.metadata_json LIKE ? COLLATE NOCASE)"
+            )
+            parameters.extend([pattern] * 5)
+        if source:
+            conditions.append("s.name = ? COLLATE NOCASE")
+            parameters.append(source)
+        if document_type:
+            conditions.append("d.document_type = ? COLLATE NOCASE")
+            parameters.append(document_type)
+        if published_after:
+            conditions.append("d.publication_at >= ?")
+            parameters.append(published_after)
+        if published_before:
+            conditions.append("d.publication_at <= ?")
+            parameters.append(published_before)
+        if minimum_confidence is not None:
+            if not 0 <= minimum_confidence <= 1:
+                raise ValueError("minimum_confidence must be between 0 and 1")
+            conditions.append("d.confidence >= ?")
+            parameters.append(minimum_confidence)
+        if verification_status:
+            conditions.append("d.verification_status = ? COLLATE NOCASE")
+            parameters.append(verification_status)
+        if not include_obsolete:
+            conditions.append("d.obsolete = 0")
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        parameters.append(limit)
+        with self.storage.connect() as connection:
+            rows = connection.execute(
+                "SELECT d.*, s.name AS source_name FROM knowledge_documents d "
+                "LEFT JOIN knowledge_sources s ON s.id = d.source_id"
+                f"{where} ORDER BY COALESCE(d.modified_at, d.publication_at, "
+                "d.retrieved_at) DESC, d.id DESC LIMIT ?",
+                parameters,
+            ).fetchall()
+        return [_document_result(row) for row in rows]
+
+    def document_versions(self, document_id: int) -> list[dict[str, Any]]:
+        with self.storage.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM knowledge_document_versions WHERE document_id = ? "
+                "ORDER BY version_number",
+                (document_id,),
+            ).fetchall()
+        return [
+            {
+                **dict(row),
+                "snapshot": json.loads(row["snapshot_json"]),
+            }
+            for row in rows
+        ]
+
+    def history(self, limit: int = 100) -> list[dict[str, Any]]:
+        _validate_limit(limit)
+        with self.storage.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM knowledge_collection_runs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            ]
+
+    def quarantine(self, limit: int = 100) -> list[dict[str, Any]]:
+        _validate_limit(limit)
+        with self.storage.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT q.*, s.name AS source_name FROM knowledge_quarantine q "
+                    "LEFT JOIN knowledge_sources s ON s.id = q.source_id "
+                    "ORDER BY q.id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            ]
+
+    def verify(self, limit: int = 10_000) -> dict[str, int]:
+        _validate_limit(limit, maximum=100_000)
+        checked = valid = invalid = 0
+        verified_at = _now()
+        with self.storage.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM knowledge_documents ORDER BY id LIMIT ?", (limit,)
+            ).fetchall()
+            for row in rows:
+                checked += 1
+                try:
+                    metadata = json.loads(row["metadata_json"])
+                    if not isinstance(metadata, dict):
+                        raise ValueError("metadata is not an object")
+                    actual_hash = normalized_content_hash(
+                        document_type=row["document_type"],
+                        title=row["title"],
+                        description=row["description"],
+                        content=row["text"],
+                        canonical_url=row["canonical_url"] or row["origin_uri"],
+                        published_at=row["publication_at"],
+                        modified_at=row["modified_at"],
+                        license=row["license"],
+                        metadata=metadata,
+                    )
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    actual_hash = ""
+                is_valid = actual_hash == row["content_hash"]
+                status = "integrity_validated" if is_valid else "integrity_failed"
+                connection.execute(
+                    "UPDATE knowledge_documents SET verification_status = ?, "
+                    "last_verified_at = ? WHERE id = ?",
+                    (status, verified_at, row["id"]),
+                )
+                if is_valid:
+                    valid += 1
+                else:
+                    invalid += 1
+                    payload = json.dumps(
+                        {key: row[key] for key in _SNAPSHOT_COLUMNS},
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    connection.execute(
+                        "INSERT INTO knowledge_quarantine("
+                        "source_id, external_id, origin_uri, payload_hash, raw_payload, "
+                        "reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            row["source_id"],
+                            row["external_id"],
+                            row["canonical_url"] or row["origin_uri"],
+                            hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+                            payload,
+                            "Stored document content hash does not match normalized content",
+                            verified_at,
+                        ),
+                    )
+        return {"checked": checked, "valid": valid, "invalid": invalid}
+
+
+def _document_result(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    result["content"] = result.pop("text")
+    result["published_at"] = result.pop("publication_at")
+    result["collected_at"] = result.pop("retrieved_at")
+    result["metadata"] = json.loads(result.pop("metadata_json"))
+    return result
+
+
+def _identity_fingerprint(document: KnowledgeDocument) -> str:
+    identity = f"{document.source_id}\0{document.external_id}\0{document.content_hash}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _metadata_json(metadata: dict[str, Any]) -> str:
+    return json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _metadata_version(metadata: dict[str, Any]) -> str | None:
+    version = metadata.get("version")
+    return version if isinstance(version, str) else None
+
+
+def _validate_limit(limit: int, *, maximum: int = 1_000) -> None:
+    if not 1 <= limit <= maximum:
+        raise ValueError(f"limit must be between 1 and {maximum}")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()

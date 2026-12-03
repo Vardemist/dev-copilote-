@@ -241,6 +241,11 @@ def _parse_nvd(cve: dict[str, Any], kev: dict[str, Any] | None) -> CVERecord:
     )
 
 
+def parse_nvd_record(cve: dict[str, Any]) -> CVERecord:
+    """Parse one NVD CVE object without enriching it from CISA KEV."""
+    return _parse_nvd(cve, None)
+
+
 def _collect_products(value: object, products: dict[tuple[str, ...], AffectedProduct]) -> None:
     if isinstance(value, list):
         for item in value:

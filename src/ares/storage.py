@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sqlite3
 import tempfile
 import uuid
@@ -224,6 +225,50 @@ class Storage:
                         connection.rollback()
                         error.add_note(
                             "Could not persist migration.v7.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 8:
+                connection.commit()
+                pre_migration = self.backup(self.db_path.parent / "backups")
+                now = datetime.now(timezone.utc).isoformat()
+                for key, value in (
+                    ("migration.v8.backup_path", str(pre_migration)),
+                    ("migration.v8.status", "in_progress"),
+                ):
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now),
+                    )
+                connection.commit()
+
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v8(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                        ("complete", completed_at, "migration.v8.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value = ?, updated_at = ? "
+                            "WHERE key = ?",
+                            ("failed", failed_at, "migration.v8.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v8.status=failed: "
                             f"{status_error}"
                         )
                     raise
@@ -947,3 +992,169 @@ def _migrate_to_v7(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute("PRAGMA user_version = 7")
+
+
+def _migrate_to_v8(connection: sqlite3.Connection) -> None:
+    from .knowledge.hashing import normalized_content_hash
+
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(knowledge_documents)")
+    }
+    new_columns = {
+        "document_type": "TEXT",
+        "description": "TEXT",
+        "canonical_url": "TEXT",
+        "modified_at": "TEXT",
+        "content_hash": "TEXT",
+        "confidence": "REAL",
+        "verification_status": "TEXT NOT NULL DEFAULT 'unverified'",
+        "last_verified_at": "TEXT",
+        "schema_version": "INTEGER NOT NULL DEFAULT 1",
+    }
+    for column, declaration in new_columns.items():
+        if column not in columns:
+            connection.execute(
+                f"ALTER TABLE knowledge_documents ADD COLUMN {column} {declaration}"
+            )
+
+    connection.execute(
+        "UPDATE knowledge_documents SET canonical_url = origin_uri "
+        "WHERE canonical_url IS NULL"
+    )
+    connection.execute(
+        "UPDATE knowledge_documents SET content_hash = fingerprint "
+        "WHERE content_hash IS NULL"
+    )
+    _execute_sql_script(
+        connection,
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_document_versions (
+            id INTEGER PRIMARY KEY,
+            document_id INTEGER NOT NULL,
+            version_number INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            change_reason TEXT NOT NULL,
+            FOREIGN KEY (document_id) REFERENCES knowledge_documents(id)
+                ON DELETE CASCADE,
+            UNIQUE(document_id, version_number)
+        );
+        CREATE TABLE IF NOT EXISTS knowledge_quarantine (
+            id INTEGER PRIMARY KEY,
+            source_id INTEGER,
+            external_id TEXT,
+            origin_uri TEXT,
+            payload_hash TEXT NOT NULL,
+            raw_payload TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (source_id) REFERENCES knowledge_sources(id)
+                ON DELETE SET NULL
+        );
+        CREATE TABLE IF NOT EXISTS knowledge_collection_runs (
+            id INTEGER PRIMARY KEY,
+            source_id INTEGER,
+            source_name TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            status TEXT NOT NULL,
+            retrieved INTEGER NOT NULL DEFAULT 0,
+            inserted INTEGER NOT NULL DEFAULT 0,
+            updated INTEGER NOT NULL DEFAULT 0,
+            unchanged INTEGER NOT NULL DEFAULT 0,
+            quarantined INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            FOREIGN KEY (source_id) REFERENCES knowledge_sources(id)
+                ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_knowledge_documents_type_published
+            ON knowledge_documents(document_type, publication_at);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_documents_source_external
+            ON knowledge_documents(source_id, external_id);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_documents_verification
+            ON knowledge_documents(verification_status, confidence);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_versions_document
+            ON knowledge_document_versions(document_id, version_number DESC);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_quarantine_source
+            ON knowledge_quarantine(source_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_runs_source_started
+            ON knowledge_collection_runs(source_id, started_at DESC);
+        """
+    )
+
+    legacy_documents = connection.execute(
+        "SELECT * FROM knowledge_documents"
+    ).fetchall()
+    for document in legacy_documents:
+        if connection.execute(
+            "SELECT 1 FROM knowledge_document_versions WHERE document_id = ? LIMIT 1",
+            (document["id"],),
+        ).fetchone():
+            continue
+        try:
+            metadata = json.loads(document["metadata_json"])
+        except (TypeError, json.JSONDecodeError):
+            metadata = None
+        if isinstance(metadata, dict):
+            try:
+                content_hash = normalized_content_hash(
+                    document_type=document["document_type"],
+                    title=document["title"],
+                    description=document["description"],
+                    content=document["text"],
+                    canonical_url=document["canonical_url"] or document["origin_uri"],
+                    published_at=document["publication_at"],
+                    modified_at=document["modified_at"],
+                    license=document["license"],
+                    metadata=metadata,
+                )
+            except (TypeError, ValueError):
+                content_hash = ""
+            if content_hash:
+                connection.execute(
+                    "UPDATE knowledge_documents SET content_hash = ? WHERE id = ?",
+                    (content_hash, document["id"]),
+                )
+                document = connection.execute(
+                    "SELECT * FROM knowledge_documents WHERE id = ?",
+                    (document["id"],),
+                ).fetchone()
+        snapshot = {
+            key: document[key]
+            for key in (
+                "id",
+                "source_id",
+                "external_id",
+                "title",
+                "text",
+                "publication_at",
+                "retrieved_at",
+                "version",
+                "license",
+                "fingerprint",
+                "origin_uri",
+                "metadata_json",
+                "obsolete",
+                "document_type",
+                "description",
+                "canonical_url",
+                "modified_at",
+                "content_hash",
+                "confidence",
+                "verification_status",
+                "schema_version",
+            )
+        }
+        connection.execute(
+            "INSERT INTO knowledge_document_versions("
+            "document_id, version_number, content_hash, snapshot_json, recorded_at, "
+            "change_reason) VALUES (?, 1, ?, ?, ?, 'v8 migration baseline')",
+            (
+                document["id"],
+                document["content_hash"] or document["fingerprint"],
+                json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+                document["updated_at"],
+            ),
+        )
+    connection.execute("PRAGMA user_version = 8")

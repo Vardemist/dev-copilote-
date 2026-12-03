@@ -214,6 +214,32 @@ The SQLite schema migrates additively to version 6. Findings remain integrated
 with existing JSON/Markdown/HTML reports. See [docs/phase4.md](docs/phase4.md)
 for data sources, status semantics, scoring, limitations, and offline tests.
 
+## Phase 5, étape 2 — collecte locale de connaissances
+
+ARES peut collecter explicitement des documents publics du NVD, CVE.org, CISA
+KEV, MITRE ATT&CK et MITRE CWE, les normaliser, conserver leur provenance et
+leur historique de versions, et mettre en quarantaine les enregistrements
+invalides. La collecte requiert le mode réseau `direct`; elle n'est pas lancée
+au démarrage. Aucun RAG, embedding ou entraînement n'est ajouté à cette étape.
+
+```text
+ares knowledge sources
+ares knowledge collect nvd [--limit 100]
+ares knowledge search [QUERY] [--source SOURCE] [--document-type TYPE]
+ares knowledge history
+ares knowledge versions DOCUMENT_ID
+ares knowledge quarantine
+ares knowledge verify
+ares knowledge schedule status|enable|disable|run-due
+```
+
+Le scheduler est opt-in et `run-due` est une exécution ponctuelle explicite.
+Après une panne de collecte, les documents déjà enregistrés sont conservés;
+consultez l'historique puis relancez la commande, qui réutilise les clés
+d'identité et les hashes pour éviter les doublons. Les sources, limites réseau,
+résultats partiels et étapes de récupération sont documentés dans
+[docs/phase5-knowledge.md](docs/phase5-knowledge.md).
+
 SQLite v7 migration and manual recovery behavior is documented in
 [docs/sqlite-migration-recovery.md](docs/sqlite-migration-recovery.md).
 

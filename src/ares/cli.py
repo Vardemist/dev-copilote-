@@ -182,6 +182,69 @@ def build_parser() -> argparse.ArgumentParser:
     intel_history.add_argument("--program-id", type=int)
     intel_cves = intel_sub.add_parser("cache", help="List locally cached CVE records")
 
+    knowledge = subparsers.add_parser(
+        "knowledge", help="Collect and inspect public security knowledge locally"
+    )
+    knowledge_sub = knowledge.add_subparsers(
+        dest="knowledge_command", required=True
+    )
+    knowledge_sub.add_parser("sources", help="List registered public sources")
+    knowledge_source = knowledge_sub.add_parser(
+        "source", help="Enable or disable a public knowledge source"
+    )
+    knowledge_source.add_argument("name")
+    knowledge_source.add_argument("state", choices=["enable", "disable"])
+    knowledge_collect = knowledge_sub.add_parser(
+        "collect", help="Collect records from one public source"
+    )
+    knowledge_collect.add_argument("source")
+    knowledge_collect.add_argument("--limit", type=int, default=100)
+    knowledge_collect.add_argument("--since")
+    knowledge_search = knowledge_sub.add_parser(
+        "search", help="Search locally stored knowledge documents"
+    )
+    knowledge_search.add_argument("query", nargs="?", default="")
+    knowledge_search.add_argument("--source")
+    knowledge_search.add_argument("--document-type")
+    knowledge_search.add_argument("--published-after")
+    knowledge_search.add_argument("--published-before")
+    knowledge_search.add_argument("--minimum-confidence", type=float)
+    knowledge_search.add_argument("--verification-status")
+    knowledge_search.add_argument("--include-obsolete", action="store_true")
+    knowledge_search.add_argument("--limit", type=int, default=100)
+    knowledge_history = knowledge_sub.add_parser(
+        "history", help="List collection runs"
+    )
+    knowledge_history.add_argument("--limit", type=int, default=100)
+    knowledge_versions = knowledge_sub.add_parser(
+        "versions", help="Show the history of one document"
+    )
+    knowledge_versions.add_argument("document_id", type=int)
+    knowledge_quarantine = knowledge_sub.add_parser(
+        "quarantine", help="List records rejected by local validation"
+    )
+    knowledge_quarantine.add_argument("--limit", type=int, default=100)
+    knowledge_verify = knowledge_sub.add_parser(
+        "verify", help="Verify stored document content hashes"
+    )
+    knowledge_verify.add_argument("--limit", type=int, default=10_000)
+    knowledge_schedule = knowledge_sub.add_parser(
+        "schedule", help="Configure or run the opt-in due-source check"
+    )
+    knowledge_schedule_sub = knowledge_schedule.add_subparsers(
+        dest="knowledge_schedule_command", required=True
+    )
+    knowledge_schedule_sub.add_parser("status", help="Show scheduler configuration")
+    knowledge_schedule_enable = knowledge_schedule_sub.add_parser(
+        "enable", help="Enable the explicit due-source check"
+    )
+    knowledge_schedule_enable.add_argument("--interval-hours", type=int)
+    knowledge_schedule_sub.add_parser("disable", help="Disable the due-source check")
+    knowledge_schedule_run = knowledge_schedule_sub.add_parser(
+        "run-due", help="Run sources whose collection interval is due"
+    )
+    knowledge_schedule_run.add_argument("--limit", type=int, default=100)
+
     programs = subparsers.add_parser("programs", help="Discover and manage programs")
     programs_sub = programs.add_subparsers(dest="programs_command", required=True)
     discover = programs_sub.add_parser("discover", help="Discover from registered feeds")
@@ -581,6 +644,117 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             print(f"Intelligence error: {exc}", file=sys.stderr)
             logger.error("Vulnerability intelligence operation failed: %s", exc)
+            return 1
+
+    if args.command == "knowledge":
+        from dataclasses import asdict
+
+        from .knowledge.collector import KnowledgeCollector
+        from .knowledge.repository import KnowledgeRepository
+        from .knowledge.scheduler import KnowledgeScheduler
+
+        repository = KnowledgeRepository(storage)
+        collector = KnowledgeCollector(storage, repository=repository)
+        scheduler = KnowledgeScheduler(collector)
+        try:
+            if args.knowledge_command == "sources":
+                print(json.dumps(collector.sources(), indent=2, ensure_ascii=False))
+                return 0
+            if args.knowledge_command == "source":
+                collector.sources()
+                repository.set_source_enabled(
+                    args.name, args.state == "enable"
+                )
+                print(f"Knowledge source {args.name} {args.state}d")
+                return 0
+            if args.knowledge_command == "collect":
+                result = collector.collect(
+                    args.source, limit=args.limit, since=args.since
+                )
+                print(json.dumps(asdict(result), indent=2, ensure_ascii=False))
+                return int(result.status != "success")
+            if args.knowledge_command == "search":
+                results = repository.search(
+                    args.query,
+                    source=args.source,
+                    document_type=args.document_type,
+                    published_after=args.published_after,
+                    published_before=args.published_before,
+                    minimum_confidence=args.minimum_confidence,
+                    verification_status=args.verification_status,
+                    include_obsolete=args.include_obsolete,
+                    limit=args.limit,
+                )
+                print(json.dumps(results, indent=2, ensure_ascii=False))
+                return 0
+            if args.knowledge_command == "history":
+                print(
+                    json.dumps(
+                        repository.history(args.limit), indent=2, ensure_ascii=False
+                    )
+                )
+                return 0
+            if args.knowledge_command == "versions":
+                print(
+                    json.dumps(
+                        repository.document_versions(args.document_id),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.knowledge_command == "quarantine":
+                print(
+                    json.dumps(
+                        repository.quarantine(args.limit),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.knowledge_command == "verify":
+                result = repository.verify(args.limit)
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return int(result["invalid"] > 0)
+            if args.knowledge_command == "schedule":
+                if args.knowledge_schedule_command == "status":
+                    print(
+                        json.dumps(
+                            {
+                                "enabled": scheduler.enabled,
+                                "interval_hours": scheduler.interval_hours,
+                            },
+                            indent=2,
+                        )
+                    )
+                    return 0
+                if args.knowledge_schedule_command == "enable":
+                    scheduler.configure(
+                        enabled=True, interval_hours=args.interval_hours
+                    )
+                    print(
+                        f"Knowledge scheduler enabled; interval="
+                        f"{scheduler.interval_hours}h"
+                    )
+                    return 0
+                if args.knowledge_schedule_command == "disable":
+                    scheduler.configure(enabled=False)
+                    print("Knowledge scheduler disabled")
+                    return 0
+                results = scheduler.run_due(limit=args.limit)
+                print(
+                    json.dumps(
+                        [asdict(result) for result in results],
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return int(
+                    any(result.status != "success" for result in results)
+                )
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Knowledge error: {exc}", file=sys.stderr)
+            logger.error("Knowledge operation failed: %s", exc)
             return 1
 
     if args.command == "programs":
