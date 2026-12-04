@@ -23,6 +23,7 @@ TARGETLESS_PASSIVE_ACTIONS = frozenset({
 })
 
 # Operations that may target an explicitly authorized program asset.
+# Active scans are sensitive: they are allowed only after scope verification.
 SCOPED_ACTIONS = frozenset({
     "passive_recon",
     "asset_inventory",
@@ -31,6 +32,7 @@ SCOPED_ACTIONS = frozenset({
     "analyze_tls_observation",
     "http_head",
     "tls_handshake",
+    "active_scan",
 })
 
 
