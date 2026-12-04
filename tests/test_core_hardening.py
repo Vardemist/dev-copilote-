@@ -25,6 +25,8 @@ from ares.secrets import SecretStore
         ("passive_recon", ActionLevel.PASSIVE, False, False),
         ("http_head", ActionLevel.SENSITIVE, True, True),
         ("http_head", ActionLevel.SENSITIVE, False, False),
+        ("active_scan", ActionLevel.SENSITIVE, True, True),
+        ("active_scan", ActionLevel.SENSITIVE, False, False),
         ("denial_of_service", ActionLevel.PASSIVE, True, False),
         ("data_exfiltration", ActionLevel.SENSITIVE, True, False),
         ("out_of_scope_testing", ActionLevel.SENSITIVE, True, False),
