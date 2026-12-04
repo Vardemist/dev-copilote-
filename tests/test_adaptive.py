@@ -184,3 +184,43 @@ def test_training_creates_candidate_and_human_approval_never_activates_it(storag
         ).fetchone()
     assert row["status"] == "approved"
     assert row["activated_at"] is None
+
+
+def test_monitor_alerts_when_an_existing_advisory_is_updated(storage, monkeypatch):
+    record = SimpleNamespace(
+        cve_id="CVE-2026-12345",
+        published_at="2026-12-01",
+        modified_at="2026-12-04",
+        cvss_score=9.1,
+        cvss_severity="CRITICAL",
+        known_exploited=True,
+        fetched_at="2026-12-04T12:00:00+00:00",
+    )
+
+    class FakeIntelligenceService:
+        def __init__(self, _storage):
+            self.cache = [{
+                "cve_id": record.cve_id,
+                "modified_at": "2026-12-02",
+            }]
+
+        def cached_cves(self):
+            return list(self.cache)
+
+        def search_cves(self, _keyword, *, limit):
+            self.cache = [{
+                "cve_id": record.cve_id,
+                "modified_at": record.modified_at,
+            }]
+            return (record,)
+
+    monkeypatch.setattr("ares.adaptive.IntelligenceService", FakeIntelligenceService)
+    service = AdaptiveService(storage)
+    service.watch_keyword("nginx")
+
+    result = service.run_cve_monitor(force=True)
+
+    assert result["status"] == "success"
+    assert len(result["alerts"]) == 1
+    assert result["alerts"][0]["change_type"] == "updated"
+    assert result["alerts"][0]["previous_modified_at"] == "2026-12-02"
