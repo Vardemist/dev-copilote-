@@ -372,6 +372,22 @@ def build_parser() -> argparse.ArgumentParser:
     update_config.add_argument("--interval-hours", type=int)
     update_config.add_argument("--auto-check", choices=["enable", "disable"])
     update_config.add_argument("--auto-install", choices=["enable", "disable"])
+
+    workflow = subparsers.add_parser(
+        "workflow", help="Run and inspect controlled local workflows"
+    )
+    workflow_sub = workflow.add_subparsers(dest="workflow_command", required=True)
+    workflow_run = workflow_sub.add_parser(
+        "run", help="Run the local preflight, analysis, and report workflow"
+    )
+    workflow_run.add_argument("program_id", type=int)
+    workflow_run.add_argument("--format", choices=["json", "markdown"], default="markdown")
+    workflow_run.add_argument("--output", type=Path)
+    workflow_list = workflow_sub.add_parser("list", help="List workflow runs")
+    workflow_list.add_argument("--program-id", type=int)
+    workflow_list.add_argument("--limit", type=int, default=50)
+    workflow_show = workflow_sub.add_parser("show", help="Show one workflow run")
+    workflow_show.add_argument("run_id", type=int)
     return parser
 
 
@@ -672,6 +688,42 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"Report error: {exc}", file=sys.stderr)
             logger.error("Report generation failed: %s", exc)
+            return 1
+
+    if args.command == "workflow":
+        from .workflows import WorkflowError, WorkflowService
+
+        service = WorkflowService(storage, report_dir=settings.home / "reports")
+        try:
+            if args.workflow_command == "run":
+                result = service.run(
+                    args.program_id, report_format=args.format, output=args.output
+                )
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
+            if args.workflow_command == "list":
+                print(
+                    json.dumps(
+                        service.list_runs(
+                            program_id=args.program_id, limit=args.limit
+                        ),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.workflow_command == "show":
+                print(
+                    json.dumps(
+                        service.get_run(args.run_id),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Workflow error: {exc}", file=sys.stderr)
+            logger.error("Workflow operation failed: %s", exc)
             return 1
 
     if args.command == "intel":
