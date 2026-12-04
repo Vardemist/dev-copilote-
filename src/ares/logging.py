@@ -6,14 +6,14 @@ from pathlib import Path
 
 
 REDACTION_PATTERNS = (
-    re.compile(r"(?i)(authorization|cookie|api[_-]?key|token|password|secret)\\s*[:=]\\s*[^,\\r\\n;]+"),
+    re.compile(r"(?i)(authorization|cookie|api[_-]?key|token|password|secret)\s*[:=]\s*[^,\r\n;]+"),
 )
 
 
 def redact(value: object) -> str:
     text = str(value)
     for pattern in REDACTION_PATTERNS:
-        text = pattern.sub(r"\\1=[REDACTED]", text)
+        text = pattern.sub(r"\1=[REDACTED]", text)
     return text
 
 
