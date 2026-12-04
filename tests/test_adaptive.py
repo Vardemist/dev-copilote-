@@ -167,7 +167,12 @@ def test_training_creates_candidate_and_human_approval_never_activates_it(storag
     assert trained["human_review_required"] is True
     assert trained["model_used_for_recommendations"] is False
 
-    model_id = trained["model"]["id"]
+    with storage.connect() as db:
+        model = db.execute(
+            "SELECT id FROM model_versions WHERE version = ?",
+            (trained["model"]["version"],),
+        ).fetchone()
+    model_id = int(model["id"])
     approved = service.approve_candidate_model(model_id, confirmed=True)
 
     assert approved["status"] == "approved"
