@@ -255,10 +255,8 @@ class LearningService:
                 and payload.get("program_id") == program_id
                 and payload.get("human_validated") is True
             ):
-                details = payload.get("details", {})
-                if not isinstance(details, dict):
-                    details = {}
-                assessment = details.get("assessment")
+                # add_feedback stores caller details at the payload root.
+                assessment = payload.get("assessment")
                 if assessment not in {"helpful", "not_helpful", "incorrect"}:
                     assessment = None
                 validated_feedback.append({
