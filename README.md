@@ -417,7 +417,8 @@ ares mission run PROGRAM_ID --confirm-passive-discovery
 La découverte passive DNS/Certificate Transparency exige une option explicite.
 Aucun test actif de cible n'est lancé par une mission. Les contrôles actifs
 restent des commandes séparées avec autorisation et confirmation humaines.
-Les connecteurs directs HackerOne, Bugcrowd et Intigriti restent désactivés :
+Les APIs chercheurs HackerOne, Bugcrowd et Intigriti sont documentées, mais
+leurs connecteurs authentifiés ARES restent à implémenter et tester. En attendant,
 l'import pris en charge est un flux JSON local vérifié par l'utilisateur.
 
     ares monitor cve add nginx
