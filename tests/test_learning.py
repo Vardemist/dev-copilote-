@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,12 +76,14 @@ def test_recommendations_use_latest_local_analysis_snapshot(tmp_path: Path):
         )
         run_id = int(connection.execute("SELECT last_insert_rowid()").fetchone()[0])
         report = {"summary": {"observations": 4, "conflicts": 2}}
+        report_json = json.dumps(report, sort_keys=True, separators=(",", ":"))
+        report_hash = hashlib.sha256(report_json.encode("utf-8")).hexdigest()
         connection.execute(
             "INSERT INTO analysis_run_snapshots("
             "run_id, program_id, report_json, report_hash, created_at"
-            ") VALUES (?, ?, ?, 'test-hash', ?)",
+            ") VALUES (?, ?, ?, ?, ?)",
             (
-                run_id, program_id, json.dumps(report),
+                run_id, program_id, report_json, report_hash,
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
