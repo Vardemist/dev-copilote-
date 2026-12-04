@@ -602,6 +602,42 @@ def test_documentation_connector_checks_robots_and_extracts_provenance():
     assert candidate["raw_payload"]["size_bytes"] <= MAX_DOCUMENTATION_BYTES
 
 
+
+def test_documentation_connector_rechecks_robots_policy_for_each_collection():
+    class DocumentationClient:
+        robots_requests = 0
+
+        def allow_host(self, _host):
+            return None
+
+        def fetch_bytes(self, url, **_kwargs):
+            if url.endswith("/robots.txt"):
+                self.robots_requests += 1
+                if self.robots_requests == 1:
+                    return b"User-agent: *\\nAllow: /\\n"
+                return b"User-agent: *\\nDisallow: /\\n"
+            return b"<html><title>Guide</title><p>Public guidance</p></html>"
+
+    client = DocumentationClient()
+    connector = DocumentationConnector(
+        client,
+        KnowledgeSourceDefinition(
+            "project-guide",
+            "documentation",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+        ),
+        "reviewed",
+    )
+
+    assert connector.collect(limit=1).documents
+    assert client.robots_requests == 1
+
+    with pytest.raises(KnowledgeSourceError, match="disallows collection"):
+        connector.collect(limit=1)
+    assert client.robots_requests == 2
+
+
 def test_documentation_connector_fails_closed_for_robots_and_bad_content():
     class DocumentationClient:
         body = b"User-agent: *\nDisallow: /"
