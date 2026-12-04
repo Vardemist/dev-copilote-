@@ -150,6 +150,9 @@ def test_workflow_can_opt_in_to_passive_asset_inventory(tmp_path: Path):
     inventory = result["steps"][1]["result"]
     assert inventory["discovered_count"] == 1
     assert inventory["active_target_probes"] == 0
+    report_text = Path(result["report_path"]).read_text(encoding="utf-8")
+    assert "Passive asset inventory" in report_text
+    assert "example.test" in report_text
 
 
 def test_mission_cli_requires_explicit_passive_discovery_flag():
