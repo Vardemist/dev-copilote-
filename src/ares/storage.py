@@ -130,6 +130,16 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 """
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """SQLite connection that releases its file handle after a with block."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class Storage:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -137,7 +147,9 @@ class Storage:
         self.connect().close()
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        connection = sqlite3.connect(
+            self.db_path, factory=_ClosingConnection
+        )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
