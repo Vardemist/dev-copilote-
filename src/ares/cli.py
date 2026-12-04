@@ -325,11 +325,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rag_sub.add_parser("verify", help="Verify indexed passages and embeddings")
 
+    credentials = subparsers.add_parser(
+        "credentials", help="Manage researcher API tokens in the operating-system keyring"
+    )
+    credentials_sub = credentials.add_subparsers(
+        dest="credentials_command", required=True
+    )
+    credentials_set = credentials_sub.add_parser("set", help="Store a researcher API token securely")
+    credentials_set.add_argument("platform", choices=["bugcrowd"])
+    credentials_delete = credentials_sub.add_parser("delete", help="Delete a stored API token")
+    credentials_delete.add_argument("platform", choices=["bugcrowd"])
+    credentials_status = credentials_sub.add_parser("status", help="Check whether a token is configured")
+    credentials_status.add_argument("platform", choices=["bugcrowd"])
+
     programs = subparsers.add_parser("programs", help="Discover and manage programs")
     programs_sub = programs.add_subparsers(dest="programs_command", required=True)
     discover = programs_sub.add_parser("discover", help="Discover from registered feeds")
     discover.add_argument("--file", type=Path, help="Register and read a local JSON feed")
     discover.add_argument("--name", help="Name this local feed")
+    api_preview = programs_sub.add_parser(
+        "api-preview", help="Preview engagements available through an authenticated researcher API"
+    )
+    api_preview.add_argument("platform", choices=["bugcrowd"])
+    api_preview.add_argument("--limit", type=int, default=100)
     listing = programs_sub.add_parser("list", help="List stored programs")
     listing.add_argument("--platform")
     search = programs_sub.add_parser("search", help="Search stored programs")
@@ -1428,9 +1446,68 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("RAG operation failed: %s", exc)
             return 1
 
+    if args.command == "credentials":
+        from getpass import getpass
+        from .secrets import SecretStore
+
+        try:
+            secret_name = f"researcher_api:{args.platform}:token"
+            secrets = SecretStore()
+            if args.credentials_command == "set":
+                token = getpass(f"{args.platform.title()} researcher API token: ").strip()
+                if not token:
+                    raise ValueError("An empty API token cannot be stored")
+                secrets.set(secret_name, token)
+                print(f"{args.platform.title()} API token stored in the OS keyring")
+            elif args.credentials_command == "delete":
+                secrets.delete(secret_name)
+                print(f"{args.platform.title()} API token deleted")
+            else:
+                print(
+                    f"{args.platform.title()} API token: "
+                    f"{'configured' if secrets.get(secret_name) else 'not configured'}"
+                )
+            return 0
+        except Exception as exc:
+            print(f"Credential error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            logger.error("Credential operation failed: %s", type(exc).__name__)
+            return 1
+
     if args.command == "programs":
         service = DiscoveryService(storage)
         try:
+            if args.programs_command == "api-preview":
+                from .discovery.api import BugcrowdResearcherAPI
+                from .secrets import SecretStore
+
+                token = SecretStore().get("researcher_api:bugcrowd:token")
+                if not token:
+                    raise ValueError(
+                        "No Bugcrowd token configured. Run: ares credentials set bugcrowd"
+                    )
+                records = BugcrowdResearcherAPI(token).list_engagements(limit=args.limit)
+                print(json.dumps(
+                    {
+                        "platform": "bugcrowd",
+                        "mode": "read_only_preview",
+                        "count": len(records),
+                        "engagements": [
+                            {
+                                "id": item.external_id,
+                                "name": item.name,
+                                "code": item.code,
+                                "state": item.state,
+                                "type": item.engagement_type,
+                                "updated_at": item.updated_at,
+                                "scope_available": bool(item.scope_url),
+                            }
+                            for item in records
+                        ],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ))
+                return 0
             if args.programs_command == "discover":
                 source_id = None
                 if args.file:
