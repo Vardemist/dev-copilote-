@@ -12,6 +12,7 @@ from .storage import Storage
 
 
 WORKFLOW_STEPS = ("preflight", "analysis", "report")
+MISSION_STEPS = ("preflight", "asset_inventory", "analysis", "report")
 MAX_WORKFLOW_HISTORY = 500
 
 
@@ -28,12 +29,17 @@ class WorkflowService:
         *,
         report_dir: Path | None = None,
         analysis: AnalysisService | None = None,
+        asset_discovery: Any | None = None,
     ) -> None:
         self.storage = storage
         self.report_dir = (
             report_dir or storage.db_path.parent / "reports"
         ).expanduser().resolve()
         self.analysis = analysis or AnalysisService(storage)
+        if asset_discovery is None:
+            from .phase3.assets import AssetDiscovery
+            asset_discovery = AssetDiscovery(storage)
+        self.asset_discovery = asset_discovery
 
     def run(
         self,
@@ -41,6 +47,7 @@ class WorkflowService:
         *,
         report_format: str = "markdown",
         output: Path | None = None,
+        discover_assets: bool = False,
     ) -> dict[str, Any]:
         if report_format not in {"json", "markdown"}:
             raise ValueError("Workflow report format must be json or markdown")
@@ -51,11 +58,16 @@ class WorkflowService:
 
         program, fingerprint = self._preflight(program_id)
         now = _now()
+        steps = MISSION_STEPS if discover_assets else WORKFLOW_STEPS
         plan = {
-            "version": 1,
-            "steps": list(WORKFLOW_STEPS),
+            "version": 2 if discover_assets else 1,
+            "steps": list(steps),
             "execution": "manual",
-            "network_actions": "none",
+            "network_actions": (
+                "passive_dns_and_certificate_transparency"
+                if discover_assets else "none"
+            ),
+            "active_target_probes": False,
             "report_format": report_format,
         }
         with self.storage.connect() as connection:
@@ -72,7 +84,7 @@ class WorkflowService:
                 ),
             )
             run_id = int(cursor.lastrowid)
-            for step in WORKFLOW_STEPS:
+            for step in steps:
                 connection.execute(
                     "INSERT INTO workflow_steps(workflow_id, step_key, status) "
                     "VALUES (?, ?, 'pending')",
@@ -93,6 +105,31 @@ class WorkflowService:
                 "scope_fingerprint": fingerprint,
                 "approved_scope_rules": program["scope_rules"],
             })
+
+            if discover_assets:
+                self._start_step(run_id, "asset_inventory")
+                inventory = self.asset_discovery.discover(
+                    program_id,
+                    include_dns=True,
+                    include_certificates=True,
+                )
+                self._complete_step(
+                    run_id,
+                    "asset_inventory",
+                    {
+                        "discovered_count": len(inventory.discovered),
+                        "issues": [
+                            {
+                                "target": issue.target,
+                                "source": issue.source,
+                                "error": issue.error,
+                            }
+                            for issue in inventory.issues
+                        ],
+                        "assets": list(inventory.discovered),
+                        "active_target_probes": 0,
+                    },
+                )
 
             self._start_step(run_id, "analysis")
             analysis_result = self.analysis.run(program_id)
