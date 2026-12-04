@@ -20,8 +20,11 @@ SAFE_TARGET_ACTIONS = frozenset(
         "analyze_tls_observation",
         "http_head",
         "tls_handshake",
+        "active_scan",
     }
 )
+
+ACTIVE_TARGET_ACTIONS = frozenset({"http_head", "tls_handshake", "active_scan"})
 
 
 class ScopeError(ValueError):
@@ -152,6 +155,9 @@ class ScopeManager:
         try:
             if action not in SAFE_TARGET_ACTIONS:
                 reason = "action is not in the supported target-operation allowlist"
+                raise ScopeError(reason)
+            if action in ACTIVE_TARGET_ACTIONS and not active:
+                reason = "this action requires active authorization"
                 raise ScopeError(reason)
             parsed_target = _parse_target(target)
             normalized_target = parsed_target.host
