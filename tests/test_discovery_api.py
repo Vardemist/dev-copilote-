@@ -153,3 +153,25 @@ def test_cli_exposes_secure_bugcrowd_credentials_and_read_only_preview():
     preview = parser.parse_args(["programs", "api-preview", "bugcrowd", "--limit", "25"])
     assert preview.programs_command == "api-preview"
     assert preview.limit == 25
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 61, True, float("nan"), float("inf"), "15"])
+def test_bugcrowd_client_rejects_invalid_timeouts(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        BugcrowdResearcherAPI("Token secret", timeout=timeout)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hacker-api.bugcrowd.com:invalid/v1/engagements",
+        "https://[broken/v1/engagements",
+        "http://hacker-api.bugcrowd.com/v1/engagements",
+        "https://hacker-api.bugcrowd.com.attacker.example/v1/engagements",
+        "https://user@hacker-api.bugcrowd.com/v1/engagements",
+    ],
+)
+def test_bugcrowd_client_rejects_malformed_or_untrusted_urls(url):
+    from ares.discovery.api import _trusted_api_url
+
+    assert _trusted_api_url(url) is False
