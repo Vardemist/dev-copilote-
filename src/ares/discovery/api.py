@@ -108,7 +108,10 @@ class BugcrowdResearcherAPI:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            # Do not follow redirects: urllib's default redirect handler may
+            # forward Authorization headers to a different host.
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            with opener.open(request, timeout=self.timeout) as response:
                 if response.status != 200:
                     raise ResearcherAPIError(
                         f"Bugcrowd API returned HTTP {response.status}"
@@ -132,6 +135,11 @@ class BugcrowdResearcherAPI:
         if not isinstance(payload, dict):
             raise ResearcherAPIError("Bugcrowd API returned an invalid response")
         return payload
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _trusted_api_url(value: object) -> bool:
