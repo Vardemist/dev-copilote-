@@ -897,11 +897,22 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"Unknown program id: {args.program_id}")
                 approval = ScopeManager(storage).approval(args.program_id)
                 with storage.connect() as connection:
-                    included = connection.execute(
-                        "SELECT COUNT(*) AS count FROM scopes "
-                        "WHERE program_id=? AND rule_type='included' AND allowed=1",
+                    scope_rows = connection.execute(
+                        "SELECT rule FROM scopes WHERE program_id=? "
+                        "AND rule_type='included' AND allowed=1 ORDER BY rule",
                         (args.program_id,),
-                    ).fetchone()["count"]
+                    ).fetchall()
+                    included = len(scope_rows)
+                    first_scope_rule = scope_rows[0]["rule"] if scope_rows else None
+                scope_current = bool(
+                    approval and approval["policy_reviewed"] and first_scope_rule
+                    and ScopeManager(storage).check(
+                        args.program_id,
+                        first_scope_rule,
+                        action="passive_recon",
+                        active=False,
+                    ).allowed
+                )
                 connectors = [
                     {"platform": "hackerone", "status": "disabled", "reason": "No verified public researcher-directory API"},
                     {"platform": "bugcrowd", "status": "disabled", "reason": "Requires provisioned credentials and verified access"},
@@ -914,20 +925,7 @@ def main(argv: list[str] | None = None) -> int:
                     "policy_url": program["policy_url"],
                     "included_scope_rules": included,
                     "policy_reviewed": bool(approval and approval["policy_reviewed"]),
-                    "scope_approval_current": bool(
-                        approval and approval["policy_reviewed"]
-                        and included > 0
-                        and ScopeManager(storage).check(
-                            args.program_id,
-                            connection.execute(
-                                "SELECT rule FROM scopes WHERE program_id=? "
-                                "AND rule_type='included' AND allowed=1 ORDER BY rule LIMIT 1",
-                                (args.program_id,),
-                            ).fetchone()["rule"],
-                            action="passive_recon",
-                            active=False,
-                        ).allowed
-                    ),
+                    "scope_approval_current": scope_current,
                     "platform_connectors": connectors,
                     "planned_steps": [
                         "preflight",
@@ -943,16 +941,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ready_for_local_analysis": bool(
                         program["status"] == "active" and included > 0
                         and approval and approval["policy_reviewed"]
-                        and ScopeManager(storage).check(
-                            args.program_id,
-                            connection.execute(
-                                "SELECT rule FROM scopes WHERE program_id=? "
-                                "AND rule_type='included' AND allowed=1 ORDER BY rule LIMIT 1",
-                                (args.program_id,),
-                            ).fetchone()["rule"],
-                            action="passive_recon",
-                            active=False,
-                        ).allowed
+                        and scope_current
                     ),
                 }, indent=2, ensure_ascii=False))
                 return 0
