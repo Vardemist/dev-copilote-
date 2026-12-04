@@ -1,0 +1,127 @@
+import io
+import json
+from unittest.mock import patch
+
+import pytest
+
+from ares.discovery.api import (
+    BugcrowdResearcherAPI,
+    ResearcherAPIError,
+)
+
+
+class _Response:
+    status = 200
+
+    def __init__(self, payload):
+        self.payload = json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def read(self, size=-1):
+        return self.payload[:size]
+
+
+def _engagement(identifier="eng-1", **attributes):
+    return {
+        "id": identifier,
+        "type": "engagement",
+        "attributes": {
+            "name": "Example Program",
+            "code": "example",
+            "state": "ongoing",
+            "engagement_type": "bug_bounty",
+            "updated_at": "2026-12-01T10:00:00Z",
+            **attributes,
+        },
+        "links": {
+            "scope": "https://hacker-api.bugcrowd.com/v1/engagements/eng-1/scope"
+        },
+    }
+
+
+def test_bugcrowd_client_reads_and_normalizes_engagements():
+    payload = {
+        "data": [_engagement()],
+        "pagination": {"offset": 0, "limit": 100, "total_count": 1, "has_more": False},
+    }
+    with patch("ares.discovery.api.urllib.request.urlopen", return_value=_Response(payload)) as mocked:
+        records = BugcrowdResearcherAPI("Token example-secret").list_engagements()
+
+    assert len(records) == 1
+    assert records[0].external_id == "eng-1"
+    assert records[0].name == "Example Program"
+    assert records[0].scope_url.endswith("/scope")
+    request = mocked.call_args.args[0]
+    assert request.get_header("Authorization") == "Token example-secret"
+    assert request.get_method() == "GET"
+
+
+def test_bugcrowd_client_follows_pagination():
+    first = {
+        "data": [_engagement("one")],
+        "pagination": {"offset": 0, "limit": 1, "total_count": 2, "has_more": True},
+    }
+    second = {
+        "data": [_engagement("two")],
+        "pagination": {"offset": 1, "limit": 1, "total_count": 2, "has_more": False},
+    }
+    with patch(
+        "ares.discovery.api.urllib.request.urlopen",
+        side_effect=[_Response(first), _Response(second)],
+    ) as mocked:
+        records = BugcrowdResearcherAPI("Token secret").list_engagements(limit=2)
+
+    assert [item.external_id for item in records] == ["one", "two"]
+    assert mocked.call_count == 2
+    assert "offset=1" in mocked.call_args_list[1].args[0].full_url
+
+
+@pytest.mark.parametrize("limit", [0, -1, 501, True, "10"])
+def test_bugcrowd_client_rejects_invalid_limits(limit):
+    with pytest.raises(ValueError):
+        BugcrowdResearcherAPI("Token secret").list_engagements(limit=limit)
+
+
+def test_bugcrowd_client_rejects_missing_token():
+    with pytest.raises(ValueError):
+        BugcrowdResearcherAPI(" ")
+
+
+def test_bugcrowd_client_rejects_untrusted_scope_url():
+    payload = {
+        "data": [_engagement()],
+        "pagination": {"offset": 0, "limit": 100, "total_count": 1, "has_more": False},
+    }
+    payload["data"][0]["links"]["scope"] = "https://attacker.example/steal"
+    with patch("ares.discovery.api.urllib.request.urlopen", return_value=_Response(payload)):
+        with pytest.raises(ResearcherAPIError, match="untrusted scope URL"):
+            BugcrowdResearcherAPI("Token secret").list_engagements()
+
+
+def test_bugcrowd_client_rejects_invalid_pagination_schema():
+    payload = {"data": [], "pagination": {"has_more": "false"}}
+    with patch("ares.discovery.api.urllib.request.urlopen", return_value=_Response(payload)):
+        with pytest.raises(ResearcherAPIError, match="pagination"):
+            BugcrowdResearcherAPI("Token secret").list_engagements()
+
+
+def test_bugcrowd_client_does_not_expose_http_error_body():
+    import urllib.error
+
+    error = urllib.error.HTTPError(
+        "https://hacker-api.bugcrowd.com/v1/engagements",
+        401,
+        "Unauthorized",
+        {},
+        io.BytesIO(b"Token secret must not appear"),
+    )
+    with patch("ares.discovery.api.urllib.request.urlopen", side_effect=error):
+        with pytest.raises(ResearcherAPIError) as captured:
+            BugcrowdResearcherAPI("Token secret").list_engagements()
+
+    assert "Token secret" not in str(captured.value)
