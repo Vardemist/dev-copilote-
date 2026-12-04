@@ -211,9 +211,13 @@ class LearningService:
                 "observation_delta": observation_delta,
                 "conflicts": _trend_direction(conflict_delta),
                 "conflict_delta": conflict_delta,
-                "conflicts_persist": all(
-                    item["summary"]["conflicts"] > 0
-                    for item in chronological[-min(3, len(chronological)):]
+                "conflicts_persist": (
+                    invalid_count == 0
+                    and len(runs) >= 2
+                    and all(
+                        item["summary"]["conflicts"] > 0
+                        for item in list(reversed(runs))[-min(3, len(runs)):]
+                    )
                 ),
             })
 
