@@ -408,7 +408,14 @@ def build_parser() -> argparse.ArgumentParser:
         ],
     )
     feedback_add.add_argument("--origin", required=True)
-    feedback_add.add_argument("--details", default="{}")
+    feedback_add.add_argument(
+        "--details",
+        default="{}",
+        help=(
+            'JSON metadata; recommendation_feedback may include '
+            '"assessment": "helpful", "not_helpful", or "incorrect"'
+        ),
+    )
     feedback_add.add_argument(
         "--confirm-human-review", dest="human_validated", action="store_true",
         help="Mark this feedback as explicitly reviewed by a human",

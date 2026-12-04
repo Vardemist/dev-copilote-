@@ -24,6 +24,7 @@ ares learning feedback add 12 severity_correction --origin analyst --confirm-hum
 ares learning feedback list --program-id 12
 ares learning history 12 --limit 10
 ares learning recommend 12 --history-limit 10
+ares learning feedback add 12 recommendation_feedback --origin analyst --confirm-human-review --details '{"assessment":"incorrect","recommendation_key":"review_conflicting_evidence"}'
 ```
 
 ## Limites et sécurité

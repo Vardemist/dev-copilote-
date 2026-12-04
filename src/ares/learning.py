@@ -255,9 +255,16 @@ class LearningService:
                 and payload.get("program_id") == program_id
                 and payload.get("human_validated") is True
             ):
+                details = payload.get("details", {})
+                if not isinstance(details, dict):
+                    details = {}
+                assessment = details.get("assessment")
+                if assessment not in {"helpful", "not_helpful", "incorrect"}:
+                    assessment = None
                 validated_feedback.append({
                     "id": int(row["id"]),
                     "feedback_type": row["feedback_type"],
+                    "assessment": assessment,
                     "created_at": row["created_at"],
                 })
 
@@ -364,9 +371,15 @@ class LearningService:
             })
 
         feedback_counts: dict[str, int] = {}
+        assessment_counts: dict[str, int] = {}
         for item in validated_feedback:
             kind = item["feedback_type"]
             feedback_counts[kind] = feedback_counts.get(kind, 0) + 1
+            assessment = item["assessment"]
+            if assessment:
+                assessment_counts[assessment] = (
+                    assessment_counts.get(assessment, 0) + 1
+                )
         if feedback_counts.get("false_positive", 0):
             suggestions.append({
                 "key": "review_false_positive_patterns",
@@ -390,13 +403,26 @@ class LearningService:
                 "action_required": "human_decision",
             })
         if feedback_counts.get("recommendation_feedback", 0):
+            negative_assessments = (
+                assessment_counts.get("not_helpful", 0)
+                + assessment_counts.get("incorrect", 0)
+            )
+            if negative_assessments:
+                reason = (
+                    f"{negative_assessments} retour(s) humain(s) validé(s) "
+                    "jugent certaines recommandations peu utiles ou incorrectes."
+                )
+                priority = "high" if assessment_counts.get("incorrect", 0) else "normal"
+            else:
+                reason = (
+                    f"{feedback_counts['recommendation_feedback']} retour(s) "
+                    "validé(s) sur les recommandations sont disponibles pour revue."
+                )
+                priority = "normal"
             suggestions.append({
                 "key": "review_recommendation_quality",
-                "priority": "normal",
-                "reason": (
-                    f"{feedback_counts['recommendation_feedback']} retour(s) "
-                    "validé(s) sur les recommandations peuvent servir à leur revue."
-                ),
+                "priority": priority,
+                "reason": reason,
                 "basis": "validated_human_feedback",
                 "action_required": "human_decision",
             })
@@ -419,6 +445,7 @@ class LearningService:
             "analysis_trend": trend,
             "validated_feedback_count": len(validated_feedback),
             "validated_feedback_by_type": feedback_counts,
+            "validated_recommendation_assessments": assessment_counts,
             "recommendation_confidence": {
                 "level": confidence,
                 "basis": (

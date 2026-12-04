@@ -411,6 +411,7 @@ Exemples :
 ares learning feedback add 12 false_positive --origin analyst --details '{"observation_id":"obs_..."}'
 ares learning feedback add 12 severity_correction --origin analyst --confirm-human-review --details '{"observation_id":"obs_...","corrected_severity":"medium"}'
 ares learning feedback list --program-id 12
+ares learning feedback add 12 recommendation_feedback --origin analyst --confirm-human-review --details '{"assessment":"not_helpful","recommendation_key":"review_conflicting_evidence"}'
 ares learning recommend 12 --history-limit 10
 ares learning history 12 --limit 10
 ```
