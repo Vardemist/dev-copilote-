@@ -1,6 +1,6 @@
 # Proposition de préparation — Phase 6
 
-**Statut : proposition de cadrage, pas une spécification approuvée.**  
+**Statut : Phase 6 approuvée — premier incrément en cours.**  
 Cette note prépare la discussion de la Phase 6 après les phases 1 à 5. Elle
 n'autorise pas le développement de nouvelles fonctionnalités.
 
@@ -89,4 +89,14 @@ La Phase 6 ne devrait commencer qu'après :
 - **6.3 — Implémentation :** uniquement après validation explicite du cahier
   des charges et du plan de tests.
 
-Aucune fonctionnalité Phase 6 n'est implémentée dans cette proposition.
+## Premier incrément livré en développement
+
+Le premier incrément introduit un workflow local et manuel en trois étapes :
+
+1. `preflight` : vérifier que le programme est actif, que sa politique a été explicitement approuvée et que l'empreinte du périmètre est toujours valide ;
+2. `analysis` : lancer l'analyse locale existante sur les observations déjà stockées ;
+3. `report` : produire un rapport JSON ou Markdown sur le disque et calculer son empreinte SHA-256.
+
+Les exécutions et leurs étapes sont persistées dans SQLite (migration v13), avec historique et journalisation. La CLI expose `ares workflow run`, `ares workflow list` et `ares workflow show`.
+
+Ce premier incrément ne réalise aucune requête réseau vers les cibles, n'active aucun scan, ne soumet aucun rapport et ne planifie aucune exécution. Les étapes supplémentaires, la reprise après interruption et l'annulation contrôlée restent à concevoir et tester avant leur activation.
