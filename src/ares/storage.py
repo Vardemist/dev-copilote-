@@ -562,28 +562,62 @@ class Storage:
                     if row[0] in workflow_tables
                 }
                 if existing_workflow_tables:
-                    row = connection.execute(
+                    status_row = connection.execute(
                         "SELECT value FROM settings "
-                        "WHERE key='migration.v13.backup_path'"
+                        "WHERE key='migration.v13.status'"
                     ).fetchone()
-                    backup_path = row["value"] if row else None
-                    recovery_at = datetime.now(timezone.utc).isoformat()
-                    connection.execute(
-                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET "
-                        "value=excluded.value, updated_at=excluded.updated_at",
-                        ("migration.v13.status", "recovery_required", recovery_at),
-                    )
-                    connection.commit()
-                    raise MigrationRecoveryRequired(
-                        "Found incomplete v13 workflow schema objects "
-                        f"({', '.join(sorted(existing_workflow_tables))}). "
-                        "Preserve the active database and verify the recorded "
-                        "v12 backup before manual recovery"
-                        + (f": {backup_path}" if backup_path else ".")
-                    )
+                    migration_status = status_row["value"] if status_row else None
+                    if existing_workflow_tables == workflow_tables and migration_status == "complete":
+                        required_columns = {
+                            "workflow_runs": {
+                                "id", "program_id", "status", "plan_json",
+                                "scope_fingerprint", "report_path", "report_hash",
+                                "error", "created_at", "updated_at",
+                            },
+                            "workflow_steps": {
+                                "id", "workflow_id", "step_key", "status",
+                                "started_at", "completed_at", "result_json", "error",
+                            },
+                        }
+                        schema_is_complete = all(
+                            required <= {
+                                row["name"] for row in connection.execute(
+                                    f"PRAGMA table_info({table})"
+                                )
+                            }
+                            for table, required in required_columns.items()
+                        )
+                        if schema_is_complete:
+                            # A later migration may be retried after its version
+                            # marker was deliberately reset for recovery/testing.
+                            # Reuse the already completed, validated v13 schema.
+                            connection.execute("PRAGMA user_version = 13")
+                        else:
+                            migration_status = "incomplete_schema"
+                    if migration_status != "complete" or existing_workflow_tables != workflow_tables:
+                        row = connection.execute(
+                            "SELECT value FROM settings "
+                            "WHERE key='migration.v13.backup_path'"
+                        ).fetchone()
+                        backup_path = row["value"] if row else None
+                        recovery_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET "
+                            "value=excluded.value, updated_at=excluded.updated_at",
+                            ("migration.v13.status", "recovery_required", recovery_at),
+                        )
+                        connection.commit()
+                        raise MigrationRecoveryRequired(
+                            "Found incomplete v13 workflow schema objects "
+                            f"({', '.join(sorted(existing_workflow_tables))}). "
+                            "Preserve the active database and verify the recorded "
+                            "v12 backup before manual recovery"
+                            + (f": {backup_path}" if backup_path else ".")
+                        )
 
-                connection.commit()
+                if int(connection.execute("PRAGMA user_version").fetchone()[0]) < 13:
+                    connection.commit()
                 pre_migration = self.backup(self.db_path.parent / "backups")
                 now = datetime.now(timezone.utc).isoformat()
                 for key, value in (
