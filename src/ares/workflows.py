@@ -220,17 +220,21 @@ class WorkflowService:
             if program_row is None:
                 raise ValueError(f"Unknown program id: {program_id}")
             scope_rows = connection.execute(
-                "SELECT rule FROM scopes WHERE program_id=? "
-                "AND rule_type='included' AND allowed=1 ORDER BY rule",
+                "SELECT rule, rule_type, allowed FROM scopes WHERE program_id=? "
+                "ORDER BY rule_type, rule",
                 (program_id,),
             ).fetchall()
-        if not scope_rows:
+        included_rules = [
+            row for row in scope_rows
+            if row["rule_type"] == "included" and row["allowed"]
+        ]
+        if not included_rules:
             raise WorkflowError("Workflow denied: no approved included scope rule")
         scope = ScopeManager(self.storage)
         approval = scope.approval(program_id)
         if approval is None or not approval["policy_reviewed"]:
             raise WorkflowError("Workflow denied: program policy is not approved")
-        target = str(scope_rows[0]["rule"])
+        target = str(included_rules[0]["rule"])
         decision = scope.check(
             program_id, target, action="passive_recon", active=False
         )
@@ -239,7 +243,14 @@ class WorkflowService:
                 f"Workflow denied by current scope controls: {decision.reason}"
             )
         program = dict(program_row)
-        program["scope_rules"] = [str(row["rule"]) for row in scope_rows]
+        program["scope_rules"] = [
+            {
+                "rule": str(row["rule"]),
+                "rule_type": str(row["rule_type"]),
+                "allowed": bool(row["allowed"]),
+            }
+            for row in scope_rows
+        ]
         return program, str(approval["scope_fingerprint"])
 
     def _start_step(self, run_id: int, step: str) -> None:
