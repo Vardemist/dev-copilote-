@@ -388,6 +388,38 @@ def build_parser() -> argparse.ArgumentParser:
     workflow_list.add_argument("--limit", type=int, default=50)
     workflow_show = workflow_sub.add_parser("show", help="Show one workflow run")
     workflow_show.add_argument("run_id", type=int)
+    learning = subparsers.add_parser(
+        "learning", help="Store human feedback and inspect advisory recommendations"
+    )
+    learning_sub = learning.add_subparsers(dest="learning_command", required=True)
+    learning_feedback = learning_sub.add_parser(
+        "feedback", help="Record or list analyst feedback"
+    )
+    feedback_sub = learning_feedback.add_subparsers(
+        dest="feedback_command", required=True
+    )
+    feedback_add = feedback_sub.add_parser("add", help="Record analyst feedback")
+    feedback_add.add_argument("program_id", type=int)
+    feedback_add.add_argument(
+        "feedback_type",
+        choices=[
+            "false_positive", "severity_correction",
+            "recommendation_feedback", "analyst_note",
+        ],
+    )
+    feedback_add.add_argument("--origin", required=True)
+    feedback_add.add_argument("--details", default="{}")
+    feedback_add.add_argument(
+        "--confirm-human-review", dest="human_validated", action="store_true",
+        help="Mark this feedback as explicitly reviewed by a human",
+    )
+    feedback_list = feedback_sub.add_parser("list", help="List stored feedback")
+    feedback_list.add_argument("--program-id", type=int)
+    feedback_list.add_argument("--limit", type=int, default=100)
+    learning_recommend = learning_sub.add_parser(
+        "recommend", help="Generate deterministic advisory recommendations"
+    )
+    learning_recommend.add_argument("program_id", type=int)
     return parser
 
 
@@ -688,6 +720,42 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, sqlite3.Error) as exc:
             print(f"Report error: {exc}", file=sys.stderr)
             logger.error("Report generation failed: %s", exc)
+            return 1
+
+    if args.command == "learning":
+        from .learning import LearningError, LearningService
+
+        service = LearningService(storage)
+        try:
+            if args.learning_command == "feedback":
+                if args.feedback_command == "add":
+                    try:
+                        details = json.loads(args.details)
+                    except json.JSONDecodeError as exc:
+                        raise LearningError("--details must be valid JSON") from exc
+                    result = service.add_feedback(
+                        args.program_id,
+                        args.feedback_type,
+                        origin=args.origin,
+                        details=details,
+                        human_validated=args.human_validated,
+                    )
+                else:
+                    result = service.list_feedback(
+                        program_id=args.program_id, limit=args.limit
+                    )
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
+            if args.learning_command == "recommend":
+                print(json.dumps(
+                    service.recommendations(args.program_id),
+                    indent=2,
+                    ensure_ascii=False,
+                ))
+                return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Learning error: {exc}", file=sys.stderr)
+            logger.error("Learning operation failed: %s", exc)
             return 1
 
     if args.command == "workflow":

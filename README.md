@@ -398,6 +398,28 @@ ares update config
 ```
 
 
+## Phase 7 — mémoire de retours et recommandations
+
+La première brique de la Phase 7 ajoute un apprentissage consultatif, déterministe
+et local. Les retours sont conservés dans la table SQLite existante
+`learning_feedback` : ils ne modifient ni les modèles, ni les permissions, ni
+les règles de périmètre.
+
+Exemples :
+
+```bash
+ares learning feedback add 12 false_positive --origin analyst --details '{"observation_id":"obs_..."}'
+ares learning feedback add 12 severity_correction --origin analyst --confirm-human-review --details '{"observation_id":"obs_...","corrected_severity":"medium"}'
+ares learning feedback list --program-id 12
+ares learning recommend 12
+```
+
+Sans `--confirm-human-review`, un retour reste non validé et n'influence pas les
+recommandations. Les recommandations sont calculées à partir du dernier rapport
+d'analyse locale et des seuls retours explicitement validés par un humain. Elles
+sont informatives : ARES n'exécute aucune action, ne modifie aucun périmètre et
+ne transforme jamais une suggestion en autorisation.
+
 ## Phase 6 — Controlled local workflows (first increment)
 
 The first Phase 6 increment adds a manual, local-only workflow that connects
