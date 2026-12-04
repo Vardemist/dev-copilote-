@@ -70,11 +70,26 @@ An analysis report may contain zero observations if no reconnaissance evidence
 has been collected or imported yet. Such a report is not a finding and must not
 be interpreted as evidence that the program is secure.
 
-## Program-source limitations
+## Program-source status and API integration
 
-The current HackerOne, Bugcrowd, and Intigriti discovery connectors remain
-disabled. ARES does not scrape their websites or guess undocumented endpoints.
-The current supported intake is a user-selected local JSON feed:
+Official researcher APIs are documented for all three platforms:
+
+- HackerOne Hacker API: `GET /v1/hackers/programs`, authenticated with the
+  researcher's API username and token. Access depends on the account edition.
+- Bugcrowd Hacker API: `GET /v1/engagements`, authenticated with a researcher
+  token; Bugcrowd requires API access and verified identity.
+- Intigriti Researcher API v1: token-authenticated and currently documented as
+  beta.
+
+The API references are available at
+[HackerOne Hacker API](https://api.hackerone.com/getting-started-hacker-api/),
+[Bugcrowd Hacker API](https://docs.bugcrowd.com/hacker-api/getting-started/),
+and [Intigriti Researcher API](https://kb.intigriti.com/en/articles/8529303-intigriti-researcher-api).
+
+ARES has not yet implemented these authenticated connectors. It does not scrape
+platform websites or guess undocumented endpoints. Until the connector
+implementation is completed and tested, the supported intake remains a
+user-selected local JSON feed:
 
 ```text
 ares programs discover --file programs.json --name reviewed-export
@@ -84,10 +99,10 @@ ares programs show PROGRAM_ID
 
 The feed is an import source, not a proof of permission. Imported private
 programs remain blocked until a valid invitation is explicitly verified and
-recorded. Before enabling direct platform integration, ARES needs documented
-API access for the researcher's account, secure token storage, endpoint and
-terms verification, pagination/rate-limit handling, and tests using mocked
-responses. Credentials must never be placed in a feed file or committed.
+recorded. Before enabling direct platform integration, ARES needs secure token storage,
+endpoint and terms verification, pagination/rate-limit handling, response
+normalization, and tests using mocked responses. Credentials must never be
+placed in a feed file or committed.
 
 ## Current boundaries
 
