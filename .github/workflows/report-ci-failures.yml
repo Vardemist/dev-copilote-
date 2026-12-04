@@ -1,0 +1,75 @@
+name: Report CI failures
+
+on:
+  workflow_run:
+    workflows: ["Tests"]
+    types: [completed]
+
+permissions:
+  actions: read
+  issues: write
+  contents: read
+
+jobs:
+  report-failure:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create or reuse a bug issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const marker = `<!-- ares-ci-run:${run.id} -->`;
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "all",
+              per_page: 100
+            });
+            const duplicate = existing.data.find(issue =>
+              !issue.pull_request && issue.body?.includes(marker)
+            );
+            if (duplicate) {
+              core.info(`Issue #${duplicate.number} already tracks this failed run.`);
+              return;
+            }
+
+            const jobs = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: run.id,
+              per_page: 100
+            });
+            const failedJobs = jobs.data.jobs
+              .filter(job => job.conclusion === "failure")
+              .map(job => `- **${job.name}** — [voir les logs](${job.html_url})`);
+
+            const body = [
+              "## Échec de l'intégration continue",
+              "",
+              "ARES a détecté automatiquement un échec du workflow de tests.",
+              "",
+              `- **Branche :** \`${run.head_branch}\``,
+              `- **Commit :** \`${run.head_sha}\``,
+              `- **Workflow :** [${run.name}](${run.html_url})`,
+              `- **Conclusion :** ${run.conclusion}`,
+              "",
+              "### Jobs en échec",
+              failedJobs.length ? failedJobs.join("\n") : "- Consulter le workflow pour le détail.",
+              "",
+              "### Suivi",
+              "- [ ] Reproduire et identifier la cause",
+              "- [ ] Corriger le problème",
+              "- [ ] Relancer les tests et vérifier leur réussite",
+              "",
+              marker
+            ].join("\n");
+
+            const created = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `[CI] Échec des tests — run ${run.id}`,
+              body
+            });
+            core.info(`Created bug issue #${created.data.number}`);
