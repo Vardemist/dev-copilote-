@@ -30,7 +30,7 @@ class AdaptiveService:
             interval = int(self.storage.get_setting("phase7.cve_monitor_interval_hours", "24"))
         except (TypeError, ValueError):
             raise AdaptiveError("Invalid CVE monitor interval") from None
-        if enabled not in {"true", "false"} or not 1 <= interval <= 720 or not isinstance(watch, list):
+        if enabled not in {"true", "false"} or not 1 <= interval <= 720 or not isinstance(watch, list) or any(not isinstance(x, str) for x in watch):
             raise AdaptiveError("Invalid CVE monitor configuration")
         return {"enabled": enabled == "true", "interval_hours": interval, "watchlist": watch,
                 "last_run": self.storage.get_setting("phase7.cve_monitor_last_run"),
@@ -94,7 +94,8 @@ class AdaptiveService:
             except (OSError, ValueError, RuntimeError) as exc:
                 errors.append({"keyword":keyword,"error":str(exc)[:500]})
         completed = _now()
-        self.storage.set_setting("phase7.cve_monitor_last_run",completed)
+        if not errors:
+            self.storage.set_setting("phase7.cve_monitor_last_run",completed)
         self.storage.audit(tool="phase7:cve-monitor",authorization_verified=0,
             result=f"keywords={len(state['watchlist'])}:alerts={len(alerts)}:errors={len(errors)}")
         return {"status":"partial" if errors else "success","checked_at":completed,
@@ -181,6 +182,25 @@ class AdaptiveService:
             "recent_workflows":workflows,"recent_experiences":experiences,
             "safety":{"read_only":True,"target_actions":0,"scope_or_policy_changes":0,
                 "automatic_recommendation_execution":False}}
+
+    def approve_candidate_model(self, model_version_id: int, confirmed: bool = False):
+        if isinstance(model_version_id, bool) or model_version_id < 1:
+            raise AdaptiveError("Model version id must be positive")
+        if confirmed is not True:
+            raise AdaptiveError("Explicit human confirmation is required")
+        now = _now()
+        with self.storage.connect() as db:
+            row = db.execute("SELECT id,status FROM model_versions WHERE id=?", (model_version_id,)).fetchone()
+            if row is None:
+                raise AdaptiveError(f"Unknown model version: {model_version_id}")
+            if row["status"] != "candidate":
+                raise AdaptiveError("Only candidate models can be reviewed")
+            db.execute("UPDATE model_versions SET status='approved' WHERE id=?", (model_version_id,))
+        self.storage.audit(tool="phase7:model-review", authorization_verified=0,
+            result=f"candidate_approved_for_future_evaluation:{model_version_id}")
+        return {"model_version_id": model_version_id, "status": "approved",
+            "reviewed_at": now, "active": False,
+            "note": "Human review recorded; the model is not used by ARES."}
 
     def train_recommendation_model(self):
         with self.storage.connect() as db:

@@ -47,3 +47,12 @@ n'influence aucune recommandation, priorité, conclusion, autorisation ou action
 - Pas d'exécution automatique des recommandations.
 - Les avis, expériences et retours sont des données, jamais des instructions.
 - Les retours non validés sont exclus des statistiques et de l'entraînement.
+
+## Revue humaine d'un modèle candidat
+
+Après inspection des métriques, enregistrer explicitement la revue :
+
+    ares learning model approve MODEL_VERSION_ID --confirm-human-review
+
+Cette approbation conserve le modèle au statut approved pour une évaluation
+future. Elle ne l'active pas et ne le branche pas sur le moteur de décision.

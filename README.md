@@ -411,6 +411,7 @@ entraînement statistique expérimental. Voir docs/phase7-learning.md.
     ares learning experience list
     ares learning performance
     ares learning train
+    ares learning model approve MODEL_VERSION_ID --confirm-human-review
 
 Le monitoring est opt-in. Le modèle statistique reste candidat et n'influence
 aucune décision ni action.

@@ -446,6 +446,11 @@ def build_parser() -> argparse.ArgumentParser:
     experience_list.add_argument("--limit", type=int, default=100)
     learning_sub.add_parser("performance")
     learning_sub.add_parser("train")
+    learning_model = learning_sub.add_parser("model", help="Review a statistical candidate")
+    model_sub = learning_model.add_subparsers(dest="model_command", required=True)
+    model_approve = model_sub.add_parser("approve", help="Approve candidate for future evaluation only")
+    model_approve.add_argument("model_version_id", type=int)
+    model_approve.add_argument("--confirm-human-review", action="store_true", required=True)
     monitor = subparsers.add_parser("monitor", help="Monitor public CVE advisories")
     monitor_sub = monitor.add_subparsers(dest="monitor_command", required=True)
     monitor_cve = monitor_sub.add_parser("cve")
@@ -816,6 +821,10 @@ def main(argv: list[str] | None = None) -> int:
                 result = adaptive.train_recommendation_model()
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 return int(result.get("status") not in {"candidate_created", "insufficient_data", "insufficient_class_balance"})
+            if args.learning_command == "model":
+                result = adaptive.approve_candidate_model(args.model_version_id, confirmed=args.confirm_human_review)
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
             if args.learning_command == "feedback":
                 if args.feedback_command == "add":
                     try:
