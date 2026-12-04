@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 REDACTION_PATTERNS = (
-    re.compile(r"(?i)(authorization|cookie|api[_-]?key|token|password|secret)\\s*[:=]\\s*\\S+"),
+    re.compile(r"(?i)(authorization|cookie|api[_-]?key|token|password|secret)\\s*[:=]\\s*[^,\\r\\n;]+"),
 )
 
 
