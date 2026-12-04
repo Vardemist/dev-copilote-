@@ -92,3 +92,17 @@ def test_workflow_history_limit_is_bounded(tmp_path: Path):
 
     with pytest.raises(ValueError, match="history limit"):
         service.list_runs(limit=501)
+
+
+
+def test_workflow_cli_parser_exposes_manual_commands():
+    from ares.cli import build_parser
+
+    parser = build_parser()
+    run = parser.parse_args(["workflow", "run", "7", "--format", "json"])
+    listing = parser.parse_args(["workflow", "list", "--program-id", "7"])
+    show = parser.parse_args(["workflow", "show", "12"])
+
+    assert (run.workflow_command, run.program_id, run.format) == ("run", 7, "json")
+    assert (listing.workflow_command, listing.program_id) == ("list", 7)
+    assert (show.workflow_command, show.run_id) == ("show", 12)
