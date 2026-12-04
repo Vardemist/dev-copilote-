@@ -139,24 +139,109 @@ class LearningService:
             })
         return results
 
-    def recommendations(self, program_id: int) -> dict[str, Any]:
+    def history(
+        self, program_id: int, *, limit: int = 10
+    ) -> dict[str, Any]:
         if isinstance(program_id, bool) or program_id < 1:
             raise LearningError("program_id must be a positive integer")
+        if isinstance(limit, bool) or not 1 <= limit <= 50:
+            raise LearningError("history limit must be between 1 and 50")
+
         with self.storage.connect() as connection:
             program = connection.execute(
-                "SELECT id, name, status FROM programs WHERE id=?", (program_id,)
+                "SELECT id, name FROM programs WHERE id=?", (program_id,)
             ).fetchone()
             if program is None:
                 raise LearningError(f"Unknown program id: {program_id}")
-            snapshot = connection.execute(
-                "SELECT s.run_id, s.report_json, s.report_hash, s.created_at "
-                "FROM analysis_run_snapshots s "
-                "WHERE s.program_id=? ORDER BY s.run_id DESC LIMIT 1",
-                (program_id,),
-            ).fetchone()
+            rows = connection.execute(
+                "SELECT run_id, report_json, report_hash, created_at "
+                "FROM analysis_run_snapshots WHERE program_id=? "
+                "ORDER BY run_id DESC LIMIT ?",
+                (program_id, limit),
+            ).fetchall()
+
+        runs: list[dict[str, Any]] = []
+        invalid_count = 0
+        for row in rows:
+            encoded = str(row["report_json"])
+            digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            if digest != row["report_hash"]:
+                invalid_count += 1
+                runs.append({
+                    "run_id": int(row["run_id"]),
+                    "created_at": row["created_at"],
+                    "integrity": "invalid",
+                    "summary": None,
+                })
+                continue
+            report = _decode_snapshot(encoded)
+            raw_summary = report.get("summary", {})
+            summary = raw_summary if isinstance(raw_summary, dict) else {}
+            runs.append({
+                "run_id": int(row["run_id"]),
+                "created_at": row["created_at"],
+                "integrity": "verified",
+                "summary": {
+                    "observations": _safe_count(summary.get("observations")),
+                    "conflicts": _safe_count(summary.get("conflicts")),
+                    "correlations": _safe_count(summary.get("correlations")),
+                    "relations": _safe_count(summary.get("relations")),
+                    "retrieved_documents": _safe_count(
+                        summary.get("retrieved_documents")
+                    ),
+                },
+            })
+
+        verified = [item for item in runs if item["integrity"] == "verified"]
+        chronological = list(reversed(verified))
+        trend: dict[str, Any] = {
+            "runs_considered": len(verified),
+            "invalid_snapshots": invalid_count,
+            "observations": "insufficient_history",
+            "conflicts": "insufficient_history",
+            "conflicts_persist": False,
+        }
+        if len(chronological) >= 2:
+            first = chronological[0]["summary"]
+            latest = chronological[-1]["summary"]
+            observation_delta = latest["observations"] - first["observations"]
+            conflict_delta = latest["conflicts"] - first["conflicts"]
+            trend.update({
+                "observations": _trend_direction(observation_delta),
+                "observation_delta": observation_delta,
+                "conflicts": _trend_direction(conflict_delta),
+                "conflict_delta": conflict_delta,
+                "conflicts_persist": all(
+                    item["summary"]["conflicts"] > 0
+                    for item in chronological[-min(3, len(chronological)):]
+                ),
+            })
+
+        return {
+            "program": {"id": int(program["id"]), "name": program["name"]},
+            "limit": limit,
+            "runs": runs,
+            "trend": trend,
+        }
+
+    def recommendations(
+        self, program_id: int, *, history_limit: int = 10
+    ) -> dict[str, Any]:
+        if isinstance(program_id, bool) or program_id < 1:
+            raise LearningError("program_id must be a positive integer")
+        history = self.history(program_id, limit=history_limit)
+        runs = history["runs"]
+        latest = runs[0] if runs else None
+
+        with self.storage.connect() as connection:
             feedback_rows = connection.execute(
-                "SELECT id, feedback_type, payload_json FROM learning_feedback "
-                "WHERE validation_level='human_validated' ORDER BY id DESC LIMIT 500"
+                "SELECT id, feedback_type, payload_json, created_at "
+                "FROM learning_feedback "
+                "WHERE validation_level='human_validated' "
+                "AND CASE WHEN json_valid(payload_json) "
+                "THEN json_extract(payload_json, '$.program_id') END = ? "
+                "ORDER BY id DESC LIMIT 500",
+                (program_id,),
             ).fetchall()
 
         validated_feedback: list[dict[str, Any]] = []
@@ -171,14 +256,20 @@ class LearningService:
                 and payload.get("human_validated") is True
             ):
                 validated_feedback.append({
-                    "id": row["id"],
+                    "id": int(row["id"]),
                     "feedback_type": row["feedback_type"],
+                    "created_at": row["created_at"],
                 })
 
         suggestions: list[dict[str, Any]] = []
         analysis_summary: dict[str, Any] | None = None
         analysis_run_id: int | None = None
-        if snapshot is None:
+        freshness: dict[str, Any] = {
+            "status": "missing",
+            "age_days": None,
+            "created_at": None,
+        }
+        if latest is None:
             suggestions.append({
                 "key": "run_local_analysis",
                 "priority": "normal",
@@ -186,57 +277,91 @@ class LearningService:
                 "basis": "absence_of_analysis_snapshot",
                 "action_required": "human_decision",
             })
+        elif latest["integrity"] != "verified":
+            suggestions.append({
+                "key": "verify_analysis_snapshot_integrity",
+                "priority": "high",
+                "reason": (
+                    "L'empreinte du dernier rapport est invalide ; ses données "
+                    "ne sont pas utilisées pour les recommandations."
+                ),
+                "basis": f"analysis_run:{latest['run_id']}:hash_mismatch",
+                "action_required": "human_decision",
+            })
+            freshness["status"] = "unverified"
+            analysis_run_id = latest["run_id"]
         else:
-            analysis_run_id = int(snapshot["run_id"])
-            snapshot_text = str(snapshot["report_json"])
-            snapshot_hash = hashlib.sha256(snapshot_text.encode("utf-8")).hexdigest()
-            if snapshot_hash != snapshot["report_hash"]:
+            analysis_run_id = latest["run_id"]
+            analysis_summary = latest["summary"]
+            freshness = _freshness(latest["created_at"])
+            observations = analysis_summary["observations"]
+            conflicts = analysis_summary["conflicts"]
+            basis = f"analysis_run:{analysis_run_id}"
+            if freshness["status"] == "stale":
                 suggestions.append({
-                    "key": "verify_analysis_snapshot_integrity",
-                    "priority": "high",
+                    "key": "refresh_analysis",
+                    "priority": "normal",
                     "reason": (
-                        "L'empreinte du dernier rapport d'analyse est invalide ; "
-                        "ses données sont ignorées."
+                        f"Le dernier rapport date de {freshness['age_days']} jour(s) ; "
+                        "une nouvelle analyse locale permettrait de vérifier si le contexte a évolué."
                     ),
-                    "basis": f"analysis_run:{analysis_run_id}:hash_mismatch",
+                    "basis": basis,
                     "action_required": "human_decision",
                 })
-            else:
-                report = _decode_snapshot(snapshot_text)
-                raw_summary = report.get("summary", {})
-                analysis_summary = raw_summary if isinstance(raw_summary, dict) else {}
-                observations = _safe_count(analysis_summary.get("observations"))
-                conflicts = _safe_count(analysis_summary.get("conflicts"))
-                if observations == 0:
-                    suggestions.append({
-                        "key": "review_observation_sources",
-                        "priority": "normal",
-                        "reason": "Le dernier rapport ne contient aucune observation.",
-                        "basis": f"analysis_run:{analysis_run_id}",
-                        "action_required": "human_decision",
-                    })
-                if conflicts:
-                    suggestions.append({
-                        "key": "review_conflicting_evidence",
-                        "priority": "high",
-                        "reason": (
-                            f"Le dernier rapport signale {conflicts} conflit(s) "
-                            "à examiner manuellement."
-                        ),
-                        "basis": f"analysis_run:{analysis_run_id}",
-                        "action_required": "human_decision",
-                    })
-                if observations and not conflicts:
-                    suggestions.append({
-                        "key": "validate_high_value_observations",
-                        "priority": "normal",
-                        "reason": (
-                            f"{observations} observation(s) sont disponibles ; "
-                            "vérifier leur preuve et leur statut avant toute conclusion."
-                        ),
-                        "basis": f"analysis_run:{analysis_run_id}",
-                        "action_required": "human_decision",
-                    })
+            if observations == 0:
+                suggestions.append({
+                    "key": "review_observation_sources",
+                    "priority": "normal",
+                    "reason": "Le dernier rapport ne contient aucune observation.",
+                    "basis": basis,
+                    "action_required": "human_decision",
+                })
+            if conflicts:
+                suggestions.append({
+                    "key": "review_conflicting_evidence",
+                    "priority": "high",
+                    "reason": (
+                        f"Le dernier rapport signale {conflicts} conflit(s) "
+                        "à examiner manuellement."
+                    ),
+                    "basis": basis,
+                    "action_required": "human_decision",
+                })
+            if observations and not conflicts:
+                suggestions.append({
+                    "key": "validate_high_value_observations",
+                    "priority": "normal",
+                    "reason": (
+                        f"{observations} observation(s) sont disponibles ; "
+                        "vérifier leurs preuves et leur statut avant toute conclusion."
+                    ),
+                    "basis": basis,
+                    "action_required": "human_decision",
+                })
+
+        trend = history["trend"]
+        if trend["conflicts_persist"]:
+            suggestions.append({
+                "key": "investigate_recurring_conflicts",
+                "priority": "high",
+                "reason": (
+                    "Des conflits apparaissent dans plusieurs analyses successives ; "
+                    "un examen humain des sources et de leur chronologie est conseillé."
+                ),
+                "basis": "verified_analysis_history",
+                "action_required": "human_decision",
+            })
+        if trend["observations"] == "increasing":
+            suggestions.append({
+                "key": "review_new_observation_volume",
+                "priority": "normal",
+                "reason": (
+                    "Le volume d'observations augmente dans l'historique vérifié ; "
+                    "contrôler les nouvelles entrées et leur provenance."
+                ),
+                "basis": "verified_analysis_history",
+                "action_required": "human_decision",
+            })
 
         feedback_counts: dict[str, int] = {}
         for item in validated_feedback:
@@ -264,13 +389,43 @@ class LearningService:
                 "basis": "validated_human_feedback",
                 "action_required": "human_decision",
             })
+        if feedback_counts.get("recommendation_feedback", 0):
+            suggestions.append({
+                "key": "review_recommendation_quality",
+                "priority": "normal",
+                "reason": (
+                    f"{feedback_counts['recommendation_feedback']} retour(s) "
+                    "validé(s) sur les recommandations peuvent servir à leur revue."
+                ),
+                "basis": "validated_human_feedback",
+                "action_required": "human_decision",
+            })
+
+        verified_runs = trend["runs_considered"]
+        if latest is None or latest["integrity"] != "verified":
+            confidence = "low"
+        elif verified_runs >= 3 and trend["invalid_snapshots"] == 0:
+            confidence = "high"
+        elif verified_runs >= 2 and trend["invalid_snapshots"] == 0:
+            confidence = "medium"
+        else:
+            confidence = "low"
 
         return {
-            "program": {"id": int(program["id"]), "name": program["name"]},
+            "program": history["program"],
             "analysis_run_id": analysis_run_id,
             "analysis_summary": analysis_summary,
+            "analysis_freshness": freshness,
+            "analysis_trend": trend,
             "validated_feedback_count": len(validated_feedback),
             "validated_feedback_by_type": feedback_counts,
+            "recommendation_confidence": {
+                "level": confidence,
+                "basis": (
+                    "Number and integrity of available analysis snapshots; "
+                    "this is not a probability that a finding is true."
+                ),
+            },
             "suggestions": suggestions,
             "autonomy": "advisory_only",
             "safety": {
@@ -282,6 +437,33 @@ class LearningService:
             },
         }
 
+
+
+
+def _trend_direction(delta: int) -> str:
+    if delta > 0:
+        return "increasing"
+    if delta < 0:
+        return "decreasing"
+    return "stable"
+
+
+def _freshness(created_at: str) -> dict[str, Any]:
+    try:
+        timestamp = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - timestamp.astimezone(timezone.utc)).total_seconds()
+        if age_seconds < 0:
+            return {"status": "unknown", "age_days": None, "created_at": created_at}
+        age_days = int(age_seconds // 86400)
+        return {
+            "status": "stale" if age_days > 30 else "current",
+            "age_days": age_days,
+            "created_at": created_at,
+        }
+    except (AttributeError, TypeError, ValueError):
+        return {"status": "unknown", "age_days": None, "created_at": created_at}
 
 def _decode_snapshot(encoded: str) -> dict[str, Any]:
     try:

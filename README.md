@@ -411,14 +411,20 @@ Exemples :
 ares learning feedback add 12 false_positive --origin analyst --details '{"observation_id":"obs_..."}'
 ares learning feedback add 12 severity_correction --origin analyst --confirm-human-review --details '{"observation_id":"obs_...","corrected_severity":"medium"}'
 ares learning feedback list --program-id 12
-ares learning recommend 12
+ares learning recommend 12 --history-limit 10
+ares learning history 12 --limit 10
 ```
 
 Sans `--confirm-human-review`, un retour reste non validé et n'influence pas les
-recommandations. Les recommandations sont calculées à partir du dernier rapport
-d'analyse locale et des seuls retours explicitement validés par un humain. Elles
-sont informatives : ARES n'exécute aucune action, ne modifie aucun périmètre et
-ne transforme jamais une suggestion en autorisation.
+recommandations. Les recommandations combinent les derniers rapports d'analyse dont
+l'empreinte est vérifiée, leurs tendances temporelles et les seuls retours
+explicitement validés par un humain. ARES signale les rapports anciens, les
+conflits récurrents et les hausses du volume d'observations. Le niveau de
+confiance décrit uniquement la quantité et l'intégrité de l'historique disponible ;
+ce n'est pas une probabilité qu'une vulnérabilité soit réelle.
+
+Elles sont informatives : ARES n'exécute aucune action, ne modifie aucun périmètre
+et ne transforme jamais une suggestion en autorisation.
 
 ## Phase 6 — Controlled local workflows (first increment)
 

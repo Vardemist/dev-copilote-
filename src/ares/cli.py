@@ -420,6 +420,12 @@ def build_parser() -> argparse.ArgumentParser:
         "recommend", help="Generate deterministic advisory recommendations"
     )
     learning_recommend.add_argument("program_id", type=int)
+    learning_recommend.add_argument("--history-limit", type=int, default=10)
+    learning_history = learning_sub.add_parser(
+        "history", help="Inspect verified local analysis history and trends"
+    )
+    learning_history.add_argument("program_id", type=int)
+    learning_history.add_argument("--limit", type=int, default=10)
     return parser
 
 
@@ -748,7 +754,16 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.learning_command == "recommend":
                 print(json.dumps(
-                    service.recommendations(args.program_id),
+                    service.recommendations(
+                        args.program_id, history_limit=args.history_limit
+                    ),
+                    indent=2,
+                    ensure_ascii=False,
+                ))
+                return 0
+            if args.learning_command == "history":
+                print(json.dumps(
+                    service.history(args.program_id, limit=args.limit),
                     indent=2,
                     ensure_ascii=False,
                 ))
