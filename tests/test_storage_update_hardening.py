@@ -56,6 +56,16 @@ def test_storage_migration_is_idempotent_and_preserves_user_data(tmp_path: Path)
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
 
 
+def test_storage_connection_context_closes_connection(tmp_path: Path):
+    storage = _storage(tmp_path)
+
+    with storage.connect() as connection:
+        assert connection.execute("SELECT 1").fetchone()[0] == 1
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+
+
 def test_storage_backup_and_restore_round_trip(tmp_path: Path):
     storage = _storage(tmp_path)
     storage.set_setting("restore.marker", "before-backup")
