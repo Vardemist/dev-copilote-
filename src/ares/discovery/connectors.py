@@ -52,9 +52,10 @@ class BugcrowdConnector(DisabledPlatformConnector):
 
     def __init__(self) -> None:
         super().__init__(
-            "The Hacker API documents GET /v1/engagements and requires a researcher "
-            "token plus verified identity. The authenticated connector is not yet "
-            "implemented, so no API requests are made.",
+            "Read-only authenticated engagement preview is available through "
+            "'ares programs api-preview bugcrowd'. Synchronization into the local "
+            "program catalogue and scope import are not yet implemented. The API "
+            "requires a researcher token and verified identity.",
             "https://docs.bugcrowd.com/hacker-api/getting-started/",
         )
 
