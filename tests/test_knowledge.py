@@ -54,7 +54,7 @@ def _candidate(*, content: str = "Example content", published_at: str | None = N
 
 def _storage(tmp_path: Path) -> Storage:
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     return storage
 
 
@@ -824,7 +824,7 @@ def test_v8_migration_preserves_existing_v7_documents(tmp_path: Path):
             )
         connection.execute("PRAGMA user_version = 7")
 
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     documents = repository.search(source="nvd")
     assert len(documents) == 1
     assert documents[0]["external_id"] == "CVE-2025-12345"
@@ -849,7 +849,7 @@ def test_v12_migration_adds_source_policy_columns_without_losing_sources(tmp_pat
             )
         connection.execute("PRAGMA user_version=11")
 
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     upgraded = repository.source("nvd")
     assert upgraded is not None
     assert upgraded["id"] == source["id"]
