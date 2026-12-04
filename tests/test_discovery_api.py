@@ -49,7 +49,14 @@ def test_bugcrowd_client_reads_and_normalizes_engagements():
         "data": [_engagement()],
         "pagination": {"offset": 0, "limit": 100, "total_count": 1, "has_more": False},
     }
-    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(payload)})()
+    class _RecordingOpener:
+        request = None
+
+        def open(self, request, timeout):
+            self.request = request
+            return _Response(payload)
+
+    opener = _RecordingOpener()
     with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener) as mocked:
         records = BugcrowdResearcherAPI("Token example-secret").list_engagements()
 
@@ -58,9 +65,8 @@ def test_bugcrowd_client_reads_and_normalizes_engagements():
     assert records[0].name == "Example Program"
     assert records[0].scope_url.endswith("/scope")
     assert isinstance(mocked.call_args.args[0], __import__("ares.discovery.api", fromlist=["_NoRedirectHandler"])._NoRedirectHandler)
-    request = opener.open.__self__ if hasattr(opener.open, "__self__") else None
-    assert request is None or request is not None
-    assert records[0].name == "Example Program"
+    assert opener.request.get_header("Authorization") == "Token example-secret"
+    assert opener.request.get_method() == "GET"
 
 
 def test_bugcrowd_client_follows_pagination():
@@ -115,7 +121,8 @@ def test_bugcrowd_client_rejects_untrusted_scope_url():
 
 def test_bugcrowd_client_rejects_invalid_pagination_schema():
     payload = {"data": [], "pagination": {"has_more": "false"}}
-    with patch("ares.discovery.api.urllib.request.urlopen", return_value=_Response(payload)):
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(payload)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
         with pytest.raises(ResearcherAPIError, match="pagination"):
             BugcrowdResearcherAPI("Token secret").list_engagements()
 
