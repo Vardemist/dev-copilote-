@@ -99,6 +99,7 @@ class WorkflowService:
         )
         analysis_run_id: int | None = None
         report_path: Path | None = None
+        inventory_result: Any | None = None
         try:
             self._complete_step(run_id, "preflight", {
                 "program_id": program_id,
@@ -113,6 +114,7 @@ class WorkflowService:
                     include_dns=True,
                     include_certificates=True,
                 )
+                inventory_result = inventory
                 self._complete_step(
                     run_id,
                     "asset_inventory",
@@ -153,6 +155,50 @@ class WorkflowService:
             report_path = self.analysis.save_report(
                 analysis_run_id, report_format, destination
             )
+            if inventory_result is not None:
+                inventory_summary = {
+                    "discovered_count": len(inventory_result.discovered),
+                    "assets": list(inventory_result.discovered),
+                    "issues": [
+                        {
+                            "target": issue.target,
+                            "source": issue.source,
+                            "error": issue.error,
+                        }
+                        for issue in inventory_result.issues
+                    ],
+                    "active_target_probes": 0,
+                }
+                if report_format == "json":
+                    report_document = json.loads(report_path.read_text(encoding="utf-8"))
+                    report_document["mission"] = {
+                        "asset_inventory": inventory_summary,
+                        "active_target_probes": 0,
+                    }
+                    report_path.write_text(
+                        json.dumps(report_document, indent=2, ensure_ascii=False) + "\\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    asset_lines = [
+                        "",
+                        "## Passive asset inventory",
+                        "",
+                        f"Discovered assets: {inventory_summary['discovered_count']}",
+                        "",
+                        "Active target probes: 0",
+                    ]
+                    for asset in inventory_summary["assets"]:
+                        asset_lines.append(
+                            f"- {asset.get('asset', 'unknown')} "
+                            f"({'in scope' if asset.get('in_scope') else 'out of scope'})"
+                        )
+                    for issue in inventory_summary["issues"]:
+                        asset_lines.append(
+                            f"- Lookup issue for {issue['target']} ({issue['source']}): {issue['error']}"
+                        )
+                    with report_path.open("a", encoding="utf-8") as stream:
+                        stream.write("\\n".join(asset_lines) + "\\n")
             report_hash = hashlib.sha256(
                 report_path.read_bytes()
             ).hexdigest()
