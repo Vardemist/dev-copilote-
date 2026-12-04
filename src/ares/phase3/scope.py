@@ -247,7 +247,9 @@ class ScopeManager:
                         "per-target active probe rate limit: wait at least "
                         f"{self.ACTIVE_PROBE_INTERVAL.total_seconds():g} seconds"
                     )
-        except (ScopeError, TypeError, ValueError):
+        except ScopeError as exc:
+            reason = str(exc)
+        except (TypeError, ValueError):
             reason = "target or scope could not be safely verified"
 
         self.storage.audit(
