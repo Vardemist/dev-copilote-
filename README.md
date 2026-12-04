@@ -398,11 +398,27 @@ ares update config
 ```
 
 
-## Phase 7 — intelligence adaptative
+## Phase 7 — intelligence adaptative et missions contrôlées
 
 La Phase 7 ajoute un monitoring CVE public activable, un dashboard en lecture seule,
 une mémoire d'expériences persistante, des métriques de retours humains et un
-entraînement statistique expérimental. Voir docs/phase7-learning.md.
+entraînement statistique expérimental. Elle ajoute aussi un premier orchestrateur
+de missions Bug Bounty : vérification du programme et du périmètre, inventaire
+passif facultatif, analyse locale des preuves existantes et rapport local.
+Voir [docs/phase7-learning.md](docs/phase7-learning.md) et
+[docs/phase7-missions.md](docs/phase7-missions.md).
+
+```text
+ares mission plan PROGRAM_ID
+ares mission run PROGRAM_ID
+ares mission run PROGRAM_ID --confirm-passive-discovery
+```
+
+La découverte passive DNS/Certificate Transparency exige une option explicite.
+Aucun test actif de cible n'est lancé par une mission. Les contrôles actifs
+restent des commandes séparées avec autorisation et confirmation humaines.
+Les connecteurs directs HackerOne, Bugcrowd et Intigriti restent désactivés :
+l'import pris en charge est un flux JSON local vérifié par l'utilisateur.
 
     ares monitor cve add nginx
     ares monitor cve config --enabled enable --interval-hours 24
