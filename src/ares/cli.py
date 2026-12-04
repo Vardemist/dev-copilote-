@@ -1460,8 +1460,11 @@ def main(argv: list[str] | None = None) -> int:
                 secrets.set(secret_name, token)
                 print(f"{args.platform.title()} API token stored in the OS keyring")
             elif args.credentials_command == "delete":
-                secrets.delete(secret_name)
-                print(f"{args.platform.title()} API token deleted")
+                if secrets.get(secret_name) is None:
+                    print(f"{args.platform.title()} API token was not configured")
+                else:
+                    secrets.delete(secret_name)
+                    print(f"{args.platform.title()} API token deleted")
             else:
                 print(
                     f"{args.platform.title()} API token: "
