@@ -125,3 +125,13 @@ def test_bugcrowd_client_does_not_expose_http_error_body():
             BugcrowdResearcherAPI("Token secret").list_engagements()
 
     assert "Token secret" not in str(captured.value)
+
+
+def test_cli_exposes_secure_bugcrowd_credentials_and_read_only_preview():
+    from ares.cli import build_parser
+
+    parser = build_parser()
+    assert parser.parse_args(["credentials", "set", "bugcrowd"]).platform == "bugcrowd"
+    preview = parser.parse_args(["programs", "api-preview", "bugcrowd", "--limit", "25"])
+    assert preview.programs_command == "api-preview"
+    assert preview.limit == 25
