@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,8 +38,14 @@ class BugcrowdResearcherAPI:
     def __init__(self, token: str, *, timeout: float = 15.0) -> None:
         if not isinstance(token, str) or not token.strip():
             raise ValueError("A Bugcrowd Hacker API token is required")
-        if timeout <= 0 or timeout > 60:
-            raise ValueError("API timeout must be between 0 and 60 seconds")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+            or timeout > 60
+        ):
+            raise ValueError("API timeout must be a finite number between 0 and 60 seconds")
         self.token = token.strip()
         self.timeout = timeout
 
@@ -145,14 +152,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _trusted_api_url(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    parsed = urllib.parse.urlsplit(value)
-    return (
-        parsed.scheme == "https"
-        and parsed.hostname == "hacker-api.bugcrowd.com"
-        and parsed.port in (None, 443)
-        and parsed.username is None
-        and parsed.password is None
-    )
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == "hacker-api.bugcrowd.com"
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        # urlsplit may raise for malformed IPv6 authorities or invalid ports.
+        return False
 
 
 def _optional_string(value: object) -> str | None:
