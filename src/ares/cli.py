@@ -388,6 +388,27 @@ def build_parser() -> argparse.ArgumentParser:
     workflow_list.add_argument("--limit", type=int, default=50)
     workflow_show = workflow_sub.add_parser("show", help="Show one workflow run")
     workflow_show.add_argument("run_id", type=int)
+
+    mission = subparsers.add_parser(
+        "mission", help="Plan or run a controlled Bug Bounty analysis mission"
+    )
+    mission_sub = mission.add_subparsers(dest="mission_command", required=True)
+    mission_plan = mission_sub.add_parser(
+        "plan", help="Inspect readiness and planned steps without network activity"
+    )
+    mission_plan.add_argument("program_id", type=int)
+    mission_run = mission_sub.add_parser(
+        "run", help="Run local analysis and reporting for an approved program"
+    )
+    mission_run.add_argument("program_id", type=int)
+    mission_run.add_argument("--format", choices=["json", "markdown"], default="markdown")
+    mission_run.add_argument("--output", type=Path)
+    mission_run.add_argument(
+        "--confirm-passive-discovery",
+        action="store_true",
+        help="Explicitly allow scoped DNS and public certificate-transparency lookups",
+    )
+
     learning = subparsers.add_parser(
         "learning", help="Store human feedback and inspect advisory recommendations"
     )
@@ -865,6 +886,69 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Learning operation failed: %s", exc)
             return 1
 
+    if args.command == "mission":
+        from .workflows import WorkflowError, WorkflowService
+
+        service = WorkflowService(storage, report_dir=settings.home / "reports")
+        try:
+            if args.mission_command == "plan":
+                program = DiscoveryService(storage).get_program(args.program_id)
+                if program is None:
+                    raise ValueError(f"Unknown program id: {args.program_id}")
+                approval = ScopeManager(storage).approval(args.program_id)
+                with storage.connect() as connection:
+                    included = connection.execute(
+                        "SELECT COUNT(*) AS count FROM scopes "
+                        "WHERE program_id=? AND rule_type='included' AND allowed=1",
+                        (args.program_id,),
+                    ).fetchone()["count"]
+                connectors = [
+                    {"platform": "hackerone", "status": "disabled", "reason": "No verified public researcher-directory API"},
+                    {"platform": "bugcrowd", "status": "disabled", "reason": "Requires provisioned credentials and verified access"},
+                    {"platform": "intigriti", "status": "disabled", "reason": "No verified public export API"},
+                ]
+                print(json.dumps({
+                    "program_id": args.program_id,
+                    "program": program["name"],
+                    "status": program["status"],
+                    "policy_url": program["policy_url"],
+                    "included_scope_rules": included,
+                    "policy_reviewed": bool(approval and approval["policy_reviewed"]),
+                    "scope_approval_current": bool(
+                        approval and approval["scope_fingerprint"] == ScopeManager(storage).scope_fingerprint(args.program_id)
+                    ),
+                    "platform_connectors": connectors,
+                    "planned_steps": [
+                        "preflight",
+                        *(
+                            ["passive_asset_inventory"]
+                            if storage.get_setting("network_mode", "direct") == "direct"
+                            else ["passive_asset_inventory_skipped_network_mode"],
+                        ),
+                        "local_analysis",
+                        "local_report",
+                    ],
+                    "active_target_probes": "not part of automatic mission execution",
+                    "ready_for_local_analysis": bool(
+                        program["status"] == "active" and included > 0
+                        and approval and approval["policy_reviewed"]
+                        and approval["scope_fingerprint"] == ScopeManager(storage).scope_fingerprint(args.program_id)
+                    ),
+                }, indent=2, ensure_ascii=False))
+                return 0
+            result = service.run(
+                args.program_id,
+                report_format=args.format,
+                output=args.output,
+                discover_assets=args.confirm_passive_discovery,
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Mission error: {exc}", file=sys.stderr)
+            logger.error("Mission operation failed: %s", exc)
+            return 1
+
     if args.command == "workflow":
         from .workflows import WorkflowError, WorkflowService
 
@@ -872,7 +956,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.workflow_command == "run":
                 result = service.run(
-                    args.program_id, report_format=args.format, output=args.output
+                    args.program_id, report_format=args.format, output=args.output,
+                    discover_assets=args.confirm_passive_discovery,
                 )
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 return 0
