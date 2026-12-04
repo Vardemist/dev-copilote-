@@ -915,7 +915,18 @@ def main(argv: list[str] | None = None) -> int:
                     "included_scope_rules": included,
                     "policy_reviewed": bool(approval and approval["policy_reviewed"]),
                     "scope_approval_current": bool(
-                        approval and approval["scope_fingerprint"] == ScopeManager(storage).scope_fingerprint(args.program_id)
+                        approval and approval["policy_reviewed"]
+                        and included > 0
+                        and ScopeManager(storage).check(
+                            args.program_id,
+                            connection.execute(
+                                "SELECT rule FROM scopes WHERE program_id=? "
+                                "AND rule_type='included' AND allowed=1 ORDER BY rule LIMIT 1",
+                                (args.program_id,),
+                            ).fetchone()["rule"],
+                            action="passive_recon",
+                            active=False,
+                        ).allowed
                     ),
                     "platform_connectors": connectors,
                     "planned_steps": [
@@ -923,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
                         *(
                             ["passive_asset_inventory"]
                             if storage.get_setting("network_mode", "direct") == "direct"
-                            else ["passive_asset_inventory_skipped_network_mode"],
+                            else ["passive_asset_inventory_skipped_network_mode"]
                         ),
                         "local_analysis",
                         "local_report",
@@ -932,7 +943,16 @@ def main(argv: list[str] | None = None) -> int:
                     "ready_for_local_analysis": bool(
                         program["status"] == "active" and included > 0
                         and approval and approval["policy_reviewed"]
-                        and approval["scope_fingerprint"] == ScopeManager(storage).scope_fingerprint(args.program_id)
+                        and ScopeManager(storage).check(
+                            args.program_id,
+                            connection.execute(
+                                "SELECT rule FROM scopes WHERE program_id=? "
+                                "AND rule_type='included' AND allowed=1 ORDER BY rule LIMIT 1",
+                                (args.program_id,),
+                            ).fetchone()["rule"],
+                            action="passive_recon",
+                            active=False,
+                        ).allowed
                     ),
                 }, indent=2, ensure_ascii=False))
                 return 0
@@ -956,8 +976,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.workflow_command == "run":
                 result = service.run(
-                    args.program_id, report_format=args.format, output=args.output,
-                    discover_assets=args.confirm_passive_discovery,
+                    args.program_id, report_format=args.format, output=args.output
                 )
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 return 0
