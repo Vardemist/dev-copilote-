@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -113,8 +114,10 @@ class LearningService:
         if program_id is not None:
             if isinstance(program_id, bool) or program_id < 1:
                 raise LearningError("program_id must be a positive integer")
-            query += " WHERE json_valid(payload_json) "
-            query += "AND json_extract(payload_json, '$.program_id') = ?"
+            query += (
+                " WHERE CASE WHEN json_valid(payload_json) "
+                "THEN json_extract(payload_json, '$.program_id') END = ?"
+            )
             parameters.append(program_id)
         query += " ORDER BY id DESC LIMIT ?"
         parameters.append(limit)
@@ -184,42 +187,56 @@ class LearningService:
                 "action_required": "human_decision",
             })
         else:
-            report = _decode_snapshot(snapshot["report_json"])
-            raw_summary = report.get("summary", {})
-            analysis_summary = raw_summary if isinstance(raw_summary, dict) else {}
             analysis_run_id = int(snapshot["run_id"])
-            observations = _safe_count(analysis_summary.get("observations"))
-            conflicts = _safe_count(analysis_summary.get("conflicts"))
-            if observations == 0:
+            snapshot_text = str(snapshot["report_json"])
+            snapshot_hash = hashlib.sha256(snapshot_text.encode("utf-8")).hexdigest()
+            if snapshot_hash != snapshot["report_hash"]:
                 suggestions.append({
-                    "key": "review_observation_sources",
-                    "priority": "normal",
-                    "reason": "Le dernier rapport ne contient aucune observation.",
-                    "basis": f"analysis_run:{analysis_run_id}",
-                    "action_required": "human_decision",
-                })
-            if conflicts:
-                suggestions.append({
-                    "key": "review_conflicting_evidence",
+                    "key": "verify_analysis_snapshot_integrity",
                     "priority": "high",
                     "reason": (
-                        f"Le dernier rapport signale {conflicts} conflit(s) "
-                        "à examiner manuellement."
+                        "L'empreinte du dernier rapport d'analyse est invalide ; "
+                        "ses données sont ignorées."
                     ),
-                    "basis": f"analysis_run:{analysis_run_id}",
+                    "basis": f"analysis_run:{analysis_run_id}:hash_mismatch",
                     "action_required": "human_decision",
                 })
-            if observations and not conflicts:
-                suggestions.append({
-                    "key": "validate_high_value_observations",
-                    "priority": "normal",
-                    "reason": (
-                        f"{observations} observation(s) sont disponibles ; "
-                        "vérifier leur preuve et leur statut avant toute conclusion."
-                    ),
-                    "basis": f"analysis_run:{analysis_run_id}",
-                    "action_required": "human_decision",
-                })
+            else:
+                report = _decode_snapshot(snapshot_text)
+                raw_summary = report.get("summary", {})
+                analysis_summary = raw_summary if isinstance(raw_summary, dict) else {}
+                observations = _safe_count(analysis_summary.get("observations"))
+                conflicts = _safe_count(analysis_summary.get("conflicts"))
+                if observations == 0:
+                    suggestions.append({
+                        "key": "review_observation_sources",
+                        "priority": "normal",
+                        "reason": "Le dernier rapport ne contient aucune observation.",
+                        "basis": f"analysis_run:{analysis_run_id}",
+                        "action_required": "human_decision",
+                    })
+                if conflicts:
+                    suggestions.append({
+                        "key": "review_conflicting_evidence",
+                        "priority": "high",
+                        "reason": (
+                            f"Le dernier rapport signale {conflicts} conflit(s) "
+                            "à examiner manuellement."
+                        ),
+                        "basis": f"analysis_run:{analysis_run_id}",
+                        "action_required": "human_decision",
+                    })
+                if observations and not conflicts:
+                    suggestions.append({
+                        "key": "validate_high_value_observations",
+                        "priority": "normal",
+                        "reason": (
+                            f"{observations} observation(s) sont disponibles ; "
+                            "vérifier leur preuve et leur statut avant toute conclusion."
+                        ),
+                        "basis": f"analysis_run:{analysis_run_id}",
+                        "action_required": "human_decision",
+                    })
 
         feedback_counts: dict[str, int] = {}
         for item in validated_feedback:

@@ -128,3 +128,30 @@ def test_learning_cli_parser_supports_feedback_and_recommendations():
     assert add.human_validated is True
     assert listing.feedback_command == "list"
     assert (recommend.learning_command, recommend.program_id) == ("recommend", 3)
+
+
+
+def test_recommendations_ignore_analysis_snapshot_with_invalid_hash(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    program_id = _program(storage)
+    with storage.connect() as connection:
+        connection.execute(
+            "INSERT INTO intelligence_runs(program_id, operation, started_at, status) "
+            "VALUES (?, 'analysis:run', ?, 'success')",
+            (program_id, datetime.now(timezone.utc).isoformat()),
+        )
+        run_id = int(connection.execute("SELECT last_insert_rowid()").fetchone()[0])
+        connection.execute(
+            "INSERT INTO analysis_run_snapshots("
+            "run_id, program_id, report_json, report_hash, created_at"
+            ") VALUES (?, ?, ?, 'tampered-hash', ?)",
+            (
+                run_id, program_id, json.dumps({"summary": {"observations": 99}}),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+    result = LearningService(storage).recommendations(program_id)
+    assert result["analysis_summary"] is None
+    assert result["suggestions"][0]["key"] == "verify_analysis_snapshot_integrity"
