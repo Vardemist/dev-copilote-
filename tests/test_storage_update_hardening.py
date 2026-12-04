@@ -13,7 +13,7 @@ from ares.update import UpdateError, UpdateManager
 
 def _storage(tmp_path: Path) -> Storage:
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     return storage
 
 
