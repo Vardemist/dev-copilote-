@@ -161,3 +161,30 @@ def test_mission_cli_requires_explicit_passive_discovery_flag():
 
     assert (plan.mission_command, plan.program_id) == ("plan", 7)
     assert run.confirm_passive_discovery is True
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({"status": "paused"}, "program is not active"),
+        ({"visibility": "private", "invitation_valid": 0}, "invitation is not verified"),
+    ],
+)
+def test_workflow_fails_closed_for_inactive_or_uninvited_programs(
+    tmp_path: Path, updates: dict[str, object], message: str
+):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    program_id = _program(storage)
+    assignments = ", ".join(f"{key}=?" for key in updates)
+    with storage.connect() as connection:
+        connection.execute(
+            f"UPDATE programs SET {assignments} WHERE id=?",
+            (*updates.values(), program_id),
+        )
+
+    service = WorkflowService(storage, report_dir=tmp_path / "reports")
+    with pytest.raises(WorkflowError, match=message):
+        service.run(program_id)
+
+    assert service.list_runs(program_id=program_id) == []
