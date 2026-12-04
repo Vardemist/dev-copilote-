@@ -53,7 +53,7 @@ def test_storage_migration_is_idempotent_and_preserves_user_data(tmp_path: Path)
 
     with storage.connect() as connection:
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
 
 
 def test_storage_connection_context_closes_connection(tmp_path: Path):
