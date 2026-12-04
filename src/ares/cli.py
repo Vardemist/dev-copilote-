@@ -917,9 +917,24 @@ def main(argv: list[str] | None = None) -> int:
                     ).allowed
                 )
                 connectors = [
-                    {"platform": "hackerone", "status": "disabled", "reason": "No verified public researcher-directory API"},
-                    {"platform": "bugcrowd", "status": "disabled", "reason": "Requires provisioned credentials and verified access"},
-                    {"platform": "intigriti", "status": "disabled", "reason": "No verified public export API"},
+                    {
+                        "platform": "hackerone",
+                        "status": "api_documented_credentials_required",
+                        "endpoint": "GET https://api.hackerone.com/v1/hackers/programs",
+                        "credentials": "Hacker API username and token",
+                    },
+                    {
+                        "platform": "bugcrowd",
+                        "status": "api_documented_credentials_required",
+                        "endpoint": "GET https://hacker-api.bugcrowd.com/v1/engagements",
+                        "credentials": "Hacker API token and verified researcher identity",
+                    },
+                    {
+                        "platform": "intigriti",
+                        "status": "researcher_api_beta_credentials_required",
+                        "endpoint": "Researcher API v1",
+                        "credentials": "Researcher personal access token",
+                    },
                 ]
                 print(json.dumps({
                     "program_id": args.program_id,
