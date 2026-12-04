@@ -49,7 +49,11 @@ def build_context(
                 "type": result.document_type,
                 "identifier": result.external_id,
                 "published": result.published_at,
+                "modified": result.modified_at,
+                "collected": result.collected_at,
+                "document_version": result.document_version,
                 "verification": trust,
+                "source_authority": result.source_authority_score,
                 "uri": result.canonical_url,
             },
             ensure_ascii=False,
@@ -86,9 +90,13 @@ def build_context(
                 external_id=result.external_id,
                 canonical_url=result.canonical_url,
                 published_at=result.published_at,
+                modified_at=result.modified_at,
                 collected_at=result.collected_at,
                 verification_status=result.verification_status,
                 passage=passage,
+                source_authority_score=result.source_authority_score,
+                freshness_score=result.freshness_score,
+                stale=result.stale,
             )
         )
         if result.external_id:

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import io
+import hashlib
+import html
 import json
 import re
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from urllib.parse import urlsplit, urlunsplit
+from urllib.robotparser import RobotFileParser
 from typing import Protocol
 from urllib.parse import urlencode
 
@@ -36,16 +41,25 @@ CWE_XML_URL = "https://cwe.mitre.org/data/xml/cwec_latest.xml.zip"
 ATTACK_LICENSE = "https://attack.mitre.org/resources/terms-of-use/"
 
 SOURCE_DEFINITIONS = (
-    KnowledgeSourceDefinition("nvd", "api", NVD_API),
-    KnowledgeSourceDefinition("cve-org", "api", CVEORG_API),
-    KnowledgeSourceDefinition("cisa-kev", "json-feed", CISA_KEV_URL),
-    KnowledgeSourceDefinition("mitre-attack", "stix-json", ATTACK_DATA_URL, ATTACK_LICENSE),
-    KnowledgeSourceDefinition("mitre-cwe", "xml-zip", CWE_XML_URL),
+    KnowledgeSourceDefinition("nvd", "api", NVD_API, trust_score=0.95),
+    KnowledgeSourceDefinition("cve-org", "api", CVEORG_API, trust_score=0.95),
+    KnowledgeSourceDefinition("cisa-kev", "json-feed", CISA_KEV_URL, trust_score=0.95),
+    KnowledgeSourceDefinition(
+        "mitre-attack",
+        "stix-json",
+        ATTACK_DATA_URL,
+        ATTACK_LICENSE,
+        trust_score=0.95,
+    ),
+    KnowledgeSourceDefinition(
+        "mitre-cwe", "xml-zip", CWE_XML_URL, trust_score=0.95
+    ),
 )
 
 ATTACK_MAX_BYTES = 64 * 1024 * 1024
 CWE_MAX_COMPRESSED_BYTES = 20 * 1024 * 1024
 CWE_MAX_XML_BYTES = 64 * 1024 * 1024
+MAX_DOCUMENTATION_BYTES = 2 * 1024 * 1024
 MAX_RECORD_LIMIT = 10_000
 _CWE_DOCTYPE = re.compile(br"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _CWE_ID = re.compile(r"^[0-9]{1,6}$")
@@ -267,6 +281,217 @@ class MITRECWEConnector:
             tuple(candidates[:limit]),
             complete_snapshot=len(candidates) <= limit,
         )
+
+
+@dataclass
+class DocumentationConnector:
+    client: KnowledgeHttpClient
+    definition: KnowledgeSourceDefinition
+    terms_reviewed_at: str
+    _robots: RobotFileParser | None = None
+
+    def collect(
+        self,
+        *,
+        limit: int,
+        since: str | None = None,
+        identifiers: tuple[str, ...] = (),
+    ) -> CollectionBatch:
+        _validate_limit(limit)
+        if not self.terms_reviewed_at:
+            raise KnowledgeSourceError(
+                "Documentation source terms must be reviewed before collection"
+            )
+        parsed = urlsplit(self.definition.source_uri)
+        host = parsed.hostname
+        if host is None:
+            raise KnowledgeSourceError("Documentation source URL has no hostname")
+        self.client.allow_host(host)
+        robots_url = urlunsplit(("https", host, "/robots.txt", "", ""))
+        if self._robots is None:
+            robots_text = self.client.fetch_bytes(
+                robots_url,
+                allowed_host=host,
+                accepted_mime=("text/plain",),
+                max_bytes=256 * 1024,
+                allow_not_found=True,
+            )
+            robots = RobotFileParser(robots_url)
+            if robots_text is not None:
+                try:
+                    robots_lines = robots_text.decode("utf-8").splitlines()
+                except UnicodeDecodeError as exc:
+                    raise KnowledgeSourceError(
+                        "Documentation robots.txt is not valid UTF-8"
+                    ) from exc
+                robots.parse(robots_lines)
+            else:
+                robots.parse([])
+            self._robots = robots
+        if not self._robots.can_fetch("ARES-Knowledge-Collector", self.definition.source_uri):
+            raise KnowledgeSourceError(
+                "Documentation source disallows collection in robots.txt"
+            )
+
+        payload = self.client.fetch_bytes(
+            self.definition.source_uri,
+            allowed_host=host,
+            accepted_mime=(
+                "text/html",
+                "application/xhtml+xml",
+                "text/plain",
+                "text/markdown",
+            ),
+            max_bytes=MAX_DOCUMENTATION_BYTES,
+        )
+        if payload is None:
+            raise KnowledgeSourceError("Documentation source returned no content")
+        if len(payload) > MAX_DOCUMENTATION_BYTES:
+            raise KnowledgeSourceError(
+                "Documentation response exceeded the size limit"
+            )
+        try:
+            source_text = payload.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise KnowledgeSourceError(
+                "Documentation source is not valid UTF-8"
+            ) from exc
+
+        page = _DocumentationParser()
+        page.feed(source_text)
+        page.close()
+        content = page.text() if page.saw_html else source_text
+        if not content.strip():
+            return CollectionBatch(
+                (),
+                warnings=("Documentation page contained no extractable text",),
+            )
+        collected_at = datetime.now(timezone.utc).isoformat()
+        canonical_url = urlunsplit(
+            (
+                "https",
+                host.lower(),
+                parsed.path or "/",
+                parsed.query,
+                "",
+            )
+        )
+        digest = hashlib.sha256(payload).hexdigest()
+        title = page.title or self.definition.name
+        candidate = {
+            "external_id": "DOC-"
+            + hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()[:32],
+            "document_type": "technical_documentation",
+            "title": title,
+            "description": page.description,
+            "content": content,
+            "canonical_url": canonical_url,
+            "published_at": page.published_at,
+            "modified_at": page.modified_at,
+            "metadata": {
+                "version": page.version,
+                "original_content_sha256": digest,
+                "robots_txt_url": robots_url,
+                "robots_checked_at": collected_at,
+                "terms_url": self.definition.terms_url,
+                "terms_reviewed_at": self.terms_reviewed_at,
+                "document_source_type": self.definition.source_type,
+            },
+            "raw_payload": {
+                "canonical_url": canonical_url,
+                "original_content_sha256": digest,
+                "size_bytes": len(payload),
+            },
+        }
+        return CollectionBatch((candidate,), complete_snapshot=True)
+
+
+class _DocumentationParser(HTMLParser):
+    _IGNORED_TAGS = frozenset({"script", "style", "noscript", "svg", "nav"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._ignored_depth = 0
+        self._parts: list[str] = []
+        self._title_parts: list[str] = []
+        self._in_title = False
+        self._meta: dict[str, str] = {}
+        self.saw_html = False
+
+    @property
+    def title(self) -> str | None:
+        value = " ".join(self._title_parts).strip()
+        return value[:1_000] or None
+
+    @property
+    def description(self) -> str | None:
+        return self._meta.get("description")
+
+    @property
+    def published_at(self) -> str | None:
+        return _first_metadata(
+            self._meta, "article:published_time", "datepublished", "date"
+        )
+
+    @property
+    def modified_at(self) -> str | None:
+        return _first_metadata(
+            self._meta, "article:modified_time", "last-modified", "datemodified"
+        )
+
+    @property
+    def version(self) -> str | None:
+        return _first_metadata(self._meta, "version", "software_version")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        normalized_tag = tag.casefold()
+        self.saw_html = True
+        attributes = {
+            key.casefold(): value for key, value in attrs if value is not None
+        }
+        if normalized_tag in self._IGNORED_TAGS:
+            self._ignored_depth += 1
+        if normalized_tag == "title":
+            self._in_title = True
+        if normalized_tag == "meta":
+            key = (
+                attributes.get("property")
+                or attributes.get("name")
+                or attributes.get("itemprop")
+                or ""
+            ).casefold()
+            content = attributes.get("content")
+            if key and content:
+                self._meta[key] = html.unescape(content.strip())[:2_048]
+        if normalized_tag in {"p", "br", "div", "li", "h1", "h2", "h3", "h4"}:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        normalized_tag = tag.casefold()
+        if normalized_tag in self._IGNORED_TAGS and self._ignored_depth:
+            self._ignored_depth -= 1
+        if normalized_tag == "title":
+            self._in_title = False
+        if normalized_tag in {"p", "br", "div", "li", "h1", "h2", "h3", "h4"}:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored_depth:
+            return
+        normalized = " ".join(data.split())
+        if not normalized:
+            return
+        if self._in_title:
+            self._title_parts.append(normalized)
+            return
+        self._parts.append(normalized)
+
+    def text(self) -> str:
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(self._parts)).strip()
+
+
+def _first_metadata(values: dict[str, str], *keys: str) -> str | None:
+    return next((values[key] for key in keys if values.get(key)), None)
 
 
 def build_connectors(client: KnowledgeHttpClient) -> dict[str, KnowledgeConnector]:

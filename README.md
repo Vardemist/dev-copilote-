@@ -214,24 +214,37 @@ The SQLite schema migrates additively to version 6. Findings remain integrated
 with existing JSON/Markdown/HTML reports. See [docs/phase4.md](docs/phase4.md)
 for data sources, status semantics, scoring, limitations, and offline tests.
 
-## Phase 5, étape 2 — collecte locale de connaissances
+## Phase 5 — collecte locale de connaissances et Knowledge Engine
 
 ARES peut collecter explicitement des documents publics du NVD, CVE.org, CISA
 KEV, MITRE ATT&CK et MITRE CWE, les normaliser, conserver leur provenance et
 leur historique de versions, et mettre en quarantaine les enregistrements
-invalides. La collecte requiert le mode réseau `direct`; elle n'est pas lancée
-au démarrage. Aucun RAG, embedding ou entraînement n'est ajouté à cette étape.
+invalides. Des pages de documentation officielle ou de projets open source
+peuvent aussi être enregistrées une par une après vérification humaine de leurs
+conditions; ARES vérifie `robots.txt` et ne parcourt pas les sites. La collecte
+requiert le mode réseau `direct`; elle n'est pas lancée au démarrage.
 
 ```text
+ares knowledge status
 ares knowledge sources
+ares knowledge add-source project-guide https://docs.example.org/security --terms-url https://docs.example.org/terms --terms-reviewed
 ares knowledge collect nvd [--limit 100]
+ares knowledge index [--source SOURCE]
 ares knowledge search [QUERY] [--source SOURCE] [--document-type TYPE]
+ares knowledge verify
 ares knowledge history
 ares knowledge versions DOCUMENT_ID
 ares knowledge quarantine
-ares knowledge verify
 ares knowledge schedule status|enable|disable|run-due
 ```
+
+`--terms-reviewed` est une attestation explicite avant l'enregistrement;
+elle ne prouve pas l'autorisation juridique. La confiance d'une source
+personnalisée reste inconnue (`null`) sauf configuration explicite. Les
+documents et leurs passages sont non fiables, même si leur origine est
+officielle. L'indexation locale est lexicale par défaut et ne nécessite pas
+Ollama. Voir [docs/phase5-knowledge-engine.md](docs/phase5-knowledge-engine.md)
+pour l'architecture, la provenance, les limites et la configuration Ollama.
 
 Le scheduler est opt-in et `run-due` est une exécution ponctuelle explicite.
 Après une panne de collecte, les documents déjà enregistrés sont conservés;
@@ -240,7 +253,7 @@ d'identité et les hashes pour éviter les doublons. Les sources, limites résea
 résultats partiels et étapes de récupération sont documentés dans
 [docs/phase5-knowledge.md](docs/phase5-knowledge.md).
 
-## Phase 5, étape 3 — moteur RAG local
+## Phase 5 — recherche RAG locale
 
 L'index RAG s'appuie sur les documents déjà collectés et versionnés. Il propose
 une recherche lexicale/hybride et des réponses avec citations vérifiées; sans
@@ -257,8 +270,9 @@ ares rag verify
 
 Les embeddings Ollama sont facultatifs et nécessitent une configuration
 distincte via `ARES_OLLAMA_EMBEDDING_MODEL`. Voir
-[docs/phase5-rag.md](docs/phase5-rag.md) pour le schéma versionné, les filtres,
-les citations et les garanties de traitement des passages non fiables.
+[docs/phase5-rag.md](docs/phase5-rag.md) pour le classement lexical/hybride,
+la fraîcheur, les différences possibles entre sources, les citations et les
+garanties de traitement des passages non fiables.
 
 SQLite migrations v7–v11 and manual recovery behavior are documented in
 [docs/sqlite-migration-recovery.md](docs/sqlite-migration-recovery.md).

@@ -8,10 +8,11 @@ from typing import Mapping
 from ..storage import Storage
 from .connectors import (
     SOURCE_DEFINITIONS,
+    DocumentationConnector,
     KnowledgeConnector,
     build_connectors,
 )
-from .models import CollectionSummary
+from .models import CollectionSummary, KnowledgeSourceDefinition
 from .processor import KnowledgeProcessor
 from .repository import KnowledgeRepository
 from .transport import KnowledgeHttpClient
@@ -50,9 +51,29 @@ class KnowledgeCollector:
     ) -> CollectionSummary:
         self.sources()
         source = self.repository.source(source_name)
-        if source is None or source_name not in self.connectors:
+        if source is None:
             raise ValueError(f"Unknown knowledge source: {source_name}")
         source_name = str(source["name"])
+        if source_name not in self.connectors and source["source_type"] == "documentation":
+            if not source["terms_url"] or not source["terms_reviewed_at"]:
+                raise ValueError(
+                    "Documentation source terms must be reviewed before collection"
+                )
+            definition = KnowledgeSourceDefinition(
+                name=source_name,
+                source_type="documentation",
+                source_uri=str(source["source_uri"]),
+                license=source["license"],
+                terms_url=str(source["terms_url"]),
+                trust_score=source["trust_score"],
+            )
+            self.connectors[source_name] = DocumentationConnector(
+                self.client,
+                definition,
+                str(source["terms_reviewed_at"]),
+            )
+        if source_name not in self.connectors:
+            raise ValueError(f"Unknown knowledge source: {source_name}")
         source_id = int(source["id"])
         run_id = self.repository.start_run(source_id, source_name)
         retrieved = inserted = updated = unchanged = quarantined = obsolete = 0
@@ -84,6 +105,14 @@ class KnowledgeCollector:
             for candidate in batch.documents:
                 if not isinstance(candidate, Mapping):
                     candidate = {"raw_payload": candidate}
+                candidate = dict(candidate)
+                metadata = candidate.get("metadata")
+                if isinstance(metadata, Mapping):
+                    candidate["metadata"] = {
+                        **metadata,
+                        "source_authority_score": source["trust_score"],
+                        "terms_reviewed_at": source["terms_reviewed_at"],
+                    }
                 processed = self.processor.normalize(
                     source_id,
                     source_name,

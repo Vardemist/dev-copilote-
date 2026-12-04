@@ -43,6 +43,7 @@ class SearchResult:
     canonical_url: str
     document_type: str | None
     published_at: str | None
+    modified_at: str | None
     collected_at: str
     confidence: float | None
     verification_status: str
@@ -51,12 +52,17 @@ class SearchResult:
     semantic_score: float = 0.0
     hybrid_score: float = 0.0
     exact_identifier_match: bool = False
+    source_authority_score: float | None = None
+    freshness_score: float = 0.5
+    stale: bool = False
+    document_content_hash: str | None = None
 
 
 @dataclass(frozen=True)
 class RetrievalResult:
     results: tuple[SearchResult, ...]
     warnings: tuple[str, ...] = ()
+    source_divergences: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,9 +76,13 @@ class Citation:
     external_id: str | None
     canonical_url: str
     published_at: str | None
+    modified_at: str | None
     collected_at: str
     verification_status: str
     passage: str
+    source_authority_score: float | None = None
+    freshness_score: float = 0.5
+    stale: bool = False
 
 
 @dataclass(frozen=True)

@@ -222,7 +222,23 @@ def build_parser() -> argparse.ArgumentParser:
     knowledge_sub = knowledge.add_subparsers(
         dest="knowledge_command", required=True
     )
+    knowledge_sub.add_parser("status", help="Show local Knowledge Engine status")
     knowledge_sub.add_parser("sources", help="List registered public sources")
+    knowledge_register_source = knowledge_sub.add_parser(
+        "add-source",
+        help="Register one HTTPS documentation page after reviewing its terms",
+    )
+    knowledge_register_source.add_argument("name")
+    knowledge_register_source.add_argument("url")
+    knowledge_register_source.add_argument("--terms-url", required=True)
+    knowledge_register_source.add_argument("--license")
+    knowledge_register_source.add_argument("--trust-score", type=float)
+    knowledge_register_source.add_argument(
+        "--terms-reviewed",
+        action="store_true",
+        required=True,
+        help="Confirm that the source terms permit this local collection",
+    )
     knowledge_source = knowledge_sub.add_parser(
         "source", help="Enable or disable a public knowledge source"
     )
@@ -234,6 +250,11 @@ def build_parser() -> argparse.ArgumentParser:
     knowledge_collect.add_argument("source")
     knowledge_collect.add_argument("--limit", type=int, default=100)
     knowledge_collect.add_argument("--since")
+    knowledge_index = knowledge_sub.add_parser(
+        "index", help="Index stored Knowledge documents for local search"
+    )
+    knowledge_index.add_argument("--source")
+    knowledge_index.add_argument("--document-id", type=int)
     knowledge_search = knowledge_sub.add_parser(
         "search", help="Search locally stored knowledge documents"
     )
@@ -805,6 +826,33 @@ def main(argv: list[str] | None = None) -> int:
             if args.knowledge_command == "sources":
                 print(json.dumps(collector.sources(), indent=2, ensure_ascii=False))
                 return 0
+            if args.knowledge_command == "status":
+                sources = collector.sources()
+                print(
+                    json.dumps(
+                        {
+                            **repository.status(),
+                            "network_mode": settings.network_mode.value,
+                            "enabled_sources": sum(
+                                bool(item["enabled"]) for item in sources
+                            ),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            if args.knowledge_command == "add-source":
+                result = repository.register_documentation_source(
+                    args.name,
+                    args.url,
+                    terms_url=args.terms_url,
+                    terms_reviewed=args.terms_reviewed,
+                    license=args.license,
+                    trust_score=args.trust_score,
+                )
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
             if args.knowledge_command == "source":
                 collector.sources()
                 repository.set_source_enabled(
@@ -816,6 +864,26 @@ def main(argv: list[str] | None = None) -> int:
                 result = collector.collect(
                     args.source, limit=args.limit, since=args.since
                 )
+                print(json.dumps(asdict(result), indent=2, ensure_ascii=False))
+                return int(result.status != "success")
+            if args.knowledge_command == "index":
+                from .rag import (
+                    OllamaEmbeddingProvider,
+                    OllamaLocalClient,
+                    RagIndexer,
+                    RagRepository,
+                )
+
+                embedding_provider = None
+                if settings.ollama_embedding_model:
+                    embedding_provider = OllamaEmbeddingProvider(
+                        OllamaLocalClient(settings.ollama_url),
+                        settings.ollama_embedding_model,
+                    )
+                result = RagIndexer(
+                    RagRepository(storage),
+                    embedding_provider=embedding_provider,
+                ).index(source=args.source, document_id=args.document_id)
                 print(json.dumps(asdict(result), indent=2, ensure_ascii=False))
                 return int(result.status != "success")
             if args.knowledge_command == "search":
@@ -909,6 +977,7 @@ def main(argv: list[str] | None = None) -> int:
             OllamaAnswerGenerator,
             OllamaEmbeddingProvider,
             OllamaLocalClient,
+            OllamaRagError,
             RagAnswerer,
             RagIndexer,
             RagRepository,
@@ -919,6 +988,22 @@ def main(argv: list[str] | None = None) -> int:
         ollama_client: OllamaLocalClient | None = None
         try:
             if args.rag_command == "status":
+                try:
+                    ollama_client = OllamaLocalClient(settings.ollama_url)
+                    installed_models = ollama_client.list_models()
+                    ollama_status = {
+                        "available": True,
+                        "detail": "Ollama is available on the configured loopback endpoint",
+                        "installed_models": [
+                            str(item["name"]) for item in installed_models
+                        ],
+                    }
+                except (OllamaRagError, OSError, ValueError) as exc:
+                    ollama_status = {
+                        "available": False,
+                        "detail": str(exc),
+                        "installed_models": [],
+                    }
                 print(
                     json.dumps(
                         {
@@ -927,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
                                 settings.ollama_embedding_model
                             ),
                             "generation_model_configured": settings.ollama_model,
+                            "ollama": ollama_status,
                         },
                         indent=2,
                         ensure_ascii=False,

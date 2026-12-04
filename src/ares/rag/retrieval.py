@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import date, datetime, timezone
 from typing import Any
 
 from .models import RetrievalResult, SearchResult
@@ -189,6 +190,17 @@ class RagRetriever:
             is_exact = chunk_id in exact_rank
             if is_exact:
                 hybrid_score += 2.0
+            authority = base.get("source_authority_score")
+            authority = (
+                float(authority)
+                if isinstance(authority, (int, float)) and not isinstance(authority, bool)
+                else None
+            )
+            freshness, stale = _freshness(
+                base.get("modified_at") or base.get("published_at"),
+                base.get("collected_at"),
+            )
+            hybrid_score *= 0.85 + 0.10 * freshness + 0.05 * (authority or 0.0)
             ranked.append(
                 SearchResult(
                     chunk_id=int(base["chunk_id"]),
@@ -206,6 +218,7 @@ class RagRetriever:
                     canonical_url=str(base["canonical_url"]),
                     document_type=base["document_type"],
                     published_at=base["published_at"],
+                    modified_at=base["modified_at"],
                     collected_at=str(base["collected_at"]),
                     confidence=base["confidence"],
                     verification_status=str(base["verification_status"]),
@@ -214,6 +227,10 @@ class RagRetriever:
                     semantic_score=semantic_score,
                     hybrid_score=hybrid_score,
                     exact_identifier_match=is_exact,
+                    source_authority_score=authority,
+                    freshness_score=freshness,
+                    stale=stale,
+                    document_content_hash=base["document_content_hash"],
                 )
             )
         ranked.sort(
@@ -224,7 +241,24 @@ class RagRetriever:
                 result.chunk_index,
             )
         )
-        return RetrievalResult(tuple(ranked[:limit]), tuple(dict.fromkeys(warnings)))
+        selected = tuple(ranked[:limit])
+        divergences = _source_divergences(selected)
+        if divergences:
+            identifiers = ", ".join(item["identifier"] for item in divergences)
+            warnings.append(
+                "Possible differences between independent sources were found for "
+                f"{identifiers}; compare the cited documents before drawing conclusions"
+            )
+        stale_count = sum(result.stale for result in selected)
+        if stale_count:
+            warnings.append(
+                f"{stale_count} result(s) have source dates more than one year old"
+            )
+        return RetrievalResult(
+            selected,
+            tuple(dict.fromkeys(warnings)),
+            divergences,
+        )
 
 
 def _extract_identifier(query: str) -> str | None:
@@ -293,3 +327,71 @@ def _rank_score(rank: int) -> float:
 
 def _unit_cosine_score(score: float) -> float:
     return max(0.0, min(1.0, (score + 1.0) / 2.0))
+
+
+def _freshness(
+    source_date: object,
+    collected_at: object,
+) -> tuple[float, bool]:
+    parsed = _parse_date(source_date) or _parse_date(collected_at)
+    if parsed is None:
+        return 0.5, False
+    age_days = max(
+        0.0,
+        (datetime.now(timezone.utc) - parsed).total_seconds() / 86_400,
+    )
+    return math.exp(-age_days / 365), age_days > 365
+
+
+def _parse_date(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.combine(date.fromisoformat(value), datetime.min.time())
+        except ValueError:
+            return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _source_divergences(
+    results: tuple[SearchResult, ...],
+) -> tuple[dict[str, Any], ...]:
+    by_identifier: dict[str, dict[str, SearchResult]] = {}
+    for result in results:
+        identifier = result.external_id
+        document_hash = result.document_content_hash
+        if not identifier or not isinstance(document_hash, str):
+            continue
+        source_key = result.source_uri
+        by_source = by_identifier.setdefault(identifier, {})
+        current = by_source.get(source_key)
+        if current is None or result.hybrid_score > current.hybrid_score:
+            by_source[source_key] = result
+
+    divergences = []
+    for identifier, by_source in sorted(by_identifier.items()):
+        hashes = {result.document_content_hash for result in by_source.values()}
+        if len(by_source) < 2 or len(hashes) < 2:
+            continue
+        sources = tuple(
+            {
+                "name": result.source_name,
+                "url": result.canonical_url,
+                "published_at": result.published_at,
+                "collected_at": result.collected_at,
+                "document_version": result.document_version,
+                "verification_status": result.verification_status,
+            }
+            for result in sorted(by_source.values(), key=lambda item: item.source_uri)
+        )
+        divergences.append(
+            {
+                "identifier": identifier,
+                "kind": "possible_cross_source_difference",
+                "sources": sources,
+            }
+        )
+    return tuple(divergences)

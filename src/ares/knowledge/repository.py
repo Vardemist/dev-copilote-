@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ipaddress
+import math
 import sqlite3
+import re
 from datetime import datetime, timezone
 from typing import Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
 
 from ..storage import Storage
 from .models import KnowledgeDocument, KnowledgeSourceDefinition, QuarantinedDocument
@@ -42,24 +46,110 @@ class KnowledgeRepository:
     ) -> list[dict[str, Any]]:
         for definition in definitions:
             with self.storage.connect() as connection:
-                connection.execute(
-                    "INSERT INTO knowledge_sources("
-                    "name, source_type, source_uri, license, created_at, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(name, source_uri) DO UPDATE SET "
-                    "source_type=excluded.source_type, "
-                    "license=COALESCE(excluded.license, knowledge_sources.license), "
-                    "updated_at=excluded.updated_at",
-                    (
-                        definition.name,
-                        definition.source_type,
-                        definition.source_uri,
-                        definition.license,
-                        _now(),
-                        _now(),
-                    ),
-                )
+                columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(knowledge_sources)"
+                    )
+                }
+                if {"terms_url", "trust_score"} <= columns:
+                    connection.execute(
+                        "INSERT INTO knowledge_sources("
+                        "name, source_type, source_uri, license, terms_url, trust_score, "
+                        "created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(name, source_uri) DO UPDATE SET "
+                        "source_type=excluded.source_type, "
+                        "license=COALESCE(excluded.license, knowledge_sources.license), "
+                        "terms_url=COALESCE(excluded.terms_url, knowledge_sources.terms_url), "
+                        "trust_score=COALESCE(excluded.trust_score, knowledge_sources.trust_score), "
+                        "updated_at=excluded.updated_at",
+                        (
+                            definition.name,
+                            definition.source_type,
+                            definition.source_uri,
+                            definition.license,
+                            definition.terms_url,
+                            definition.trust_score,
+                            _now(),
+                            _now(),
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT INTO knowledge_sources("
+                        "name, source_type, source_uri, license, created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(name, source_uri) DO UPDATE SET "
+                        "source_type=excluded.source_type, "
+                        "license=COALESCE(excluded.license, knowledge_sources.license), "
+                        "updated_at=excluded.updated_at",
+                        (
+                            definition.name,
+                            definition.source_type,
+                            definition.source_uri,
+                            definition.license,
+                            _now(),
+                            _now(),
+                        ),
+                    )
         return self.list_sources()
+
+    def register_documentation_source(
+        self,
+        name: str,
+        source_uri: str,
+        *,
+        terms_url: str,
+        terms_reviewed: bool,
+        license: str | None = None,
+        trust_score: float | None = None,
+    ) -> dict[str, Any]:
+        normalized_name = name.strip().casefold()
+        if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", normalized_name) is None:
+            raise ValueError("Source name must use lowercase letters, digits, or hyphens")
+        if not terms_reviewed:
+            raise ValueError("Source terms must be reviewed before registration")
+        if trust_score is not None and (
+            isinstance(trust_score, bool)
+            or not isinstance(trust_score, (int, float))
+            or not math.isfinite(trust_score)
+            or not 0 <= trust_score <= 1
+        ):
+            raise ValueError("trust_score must be between 0 and 1")
+        normalized_uri = _public_https_url(source_uri, "source_uri")
+        normalized_terms_url = _public_https_url(terms_url, "terms_url")
+        now = _now()
+        with self.storage.connect() as connection:
+            existing = connection.execute(
+                "SELECT 1 FROM knowledge_sources WHERE name=? COLLATE NOCASE",
+                (normalized_name,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Knowledge source name is already registered: {name}")
+            cursor = connection.execute(
+                "INSERT INTO knowledge_sources("
+                "name, source_type, source_uri, license, terms_url, trust_score, "
+                "terms_reviewed_at, created_at, updated_at"
+                ") VALUES (?, 'documentation', ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    normalized_name,
+                    normalized_uri,
+                    license.strip() if license and license.strip() else None,
+                    normalized_terms_url,
+                    float(trust_score) if trust_score is not None else None,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM knowledge_sources WHERE id=?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        if row is None:
+            raise sqlite3.DatabaseError("Registered knowledge source was not persisted")
+        return dict(row)
 
     def list_sources(self) -> list[dict[str, Any]]:
         with self.storage.connect() as connection:
@@ -67,6 +157,33 @@ class KnowledgeRepository:
                 "SELECT * FROM knowledge_sources ORDER BY name"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def status(self) -> dict[str, Any]:
+        with self.storage.connect() as connection:
+            source_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM knowledge_sources"
+                ).fetchone()[0]
+            )
+            document_counts = connection.execute(
+                "SELECT COUNT(*) AS documents, "
+                "SUM(CASE WHEN obsolete=1 THEN 1 ELSE 0 END) AS obsolete, "
+                "SUM(CASE WHEN verification_status IN "
+                "('unverified', 'format_validated') THEN 1 ELSE 0 END) AS unverified "
+                "FROM knowledge_documents"
+            ).fetchone()
+            last_run = connection.execute(
+                "SELECT source_name, started_at, completed_at, status, retrieved, "
+                "inserted, updated, quarantined, error "
+                "FROM knowledge_collection_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return {
+            "sources": source_count,
+            "documents": int(document_counts["documents"] or 0),
+            "obsolete_documents": int(document_counts["obsolete"] or 0),
+            "unverified_documents": int(document_counts["unverified"] or 0),
+            "last_collection": dict(last_run) if last_run else None,
+        }
 
     def source(self, name: str) -> dict[str, Any] | None:
         with self.storage.connect() as connection:
@@ -515,3 +632,49 @@ def _validate_limit(limit: int, *, maximum: int = 1_000) -> None:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _public_https_url(value: str, field: str) -> str:
+    if not isinstance(value, str) or len(value) > 2_048:
+        raise ValueError(f"{field} must be an HTTPS URL")
+    try:
+        parsed = urlsplit(value.strip())
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field} is malformed") from exc
+    if (
+        parsed.scheme.casefold() != "https"
+        or host is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or parsed.fragment
+    ):
+        raise ValueError(f"{field} must be HTTPS without credentials or fragments")
+    normalized_host = host.casefold().rstrip(".")
+    try:
+        address = ipaddress.ip_address(normalized_host)
+    except ValueError:
+        if (
+            len(normalized_host) > 253
+            or "." not in normalized_host
+            or any(
+                not label
+                or len(label) > 63
+                or label.startswith("-")
+                or label.endswith("-")
+                or not all(char.isalnum() or char == "-" for char in label)
+                for label in normalized_host.split(".")
+            )
+        ):
+            raise ValueError(f"{field} must use a public hostname")
+    else:
+        if not address.is_global:
+            raise ValueError(f"{field} cannot use a non-public IP address")
+        normalized_host = (
+            f"[{normalized_host}]" if address.version == 6 else normalized_host
+        )
+    return urlunsplit(
+        ("https", normalized_host, parsed.path or "/", parsed.query, "")
+    )

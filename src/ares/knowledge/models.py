@@ -10,6 +10,8 @@ class KnowledgeSourceDefinition:
     source_type: str
     source_uri: str
     license: str | None = None
+    terms_url: str | None = None
+    trust_score: float | None = None
 
 
 @dataclass(frozen=True)

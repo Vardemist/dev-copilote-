@@ -92,3 +92,21 @@ redirections vers d'autres hôtes sont refusées. ARES n'envoie pas les passages
 un composant local distinct; vérifiez sa configuration et les modèles installés
 selon vos exigences de confidentialité. ARES ne réalise aucune action sur les
 cibles mentionnées dans les documents.
+
+## Classement et signaux de provenance
+
+Le classement ajuste la pertinence lexicale/hybride selon la fraîcheur des
+dates source disponibles et le score d'autorité enregistré pour la source.
+Un score d'autorité absent reste inconnu; aucune confiance n'est attribuée par
+défaut aux sources personnalisées. Les résultats dont la date de modification
+ou de publication connue est supérieure à un an sont signalés comme anciens.
+
+Lorsque plusieurs sources portant le même identifiant ont des empreintes de
+document différentes, la recherche retourne un signal structuré de différence
+possible, avec les noms, URLs, dates, versions et statuts disponibles. Ce
+signal n'établit pas une contradiction : comparez les documents et leurs
+passages. Les citations exposent également les dates de modification et de
+collecte ainsi que les métadonnées de confiance/fraîcheur disponibles.
+
+Pour la collecte, la configuration Ollama et l'architecture complète, voir
+[phase5-knowledge-engine.md](phase5-knowledge-engine.md).

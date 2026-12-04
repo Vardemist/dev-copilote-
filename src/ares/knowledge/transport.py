@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import random
+import re
 import socket
 import time
 import urllib.error
@@ -74,6 +75,7 @@ class KnowledgeHttpClient:
         resolver: Callable[..., object] = socket.getaddrinfo,
         requester: Callable[[urllib.request.Request, float], object] | None = None,
         rate_limiter: HostRateLimiter | None = None,
+        allowed_hosts: frozenset[str] | set[str] = frozenset(),
     ) -> None:
         if not 0 < timeout <= 60:
             raise ValueError("Knowledge HTTP timeout must be between 0 and 60 seconds")
@@ -85,9 +87,24 @@ class KnowledgeHttpClient:
         self.jitter = jitter
         self.resolver = resolver
         self.requester = requester
+        self.allowed_hosts = frozenset((*ALLOWED_HOSTS, *allowed_hosts))
         self.rate_limiter = rate_limiter or HostRateLimiter(
             {"services.nvd.nist.gov": 6.0, "cveawg.mitre.org": 1.0}
         )
+
+    def allow_host(self, host: str) -> None:
+        normalized = host.casefold().rstrip(".")
+        if (
+            not normalized
+            or len(normalized) > 253
+            or re.fullmatch(r"[a-z0-9.-]+", normalized) is None
+            or any(
+                not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+                for label in normalized.split(".")
+            )
+        ):
+            raise KnowledgeSourceError("Knowledge source host is invalid")
+        self.allowed_hosts = frozenset((*self.allowed_hosts, normalized))
 
     def fetch_json(
         self,
@@ -121,7 +138,7 @@ class KnowledgeHttpClient:
         max_bytes: int,
         allow_not_found: bool = False,
     ) -> bytes | None:
-        host = _validate_source_url(url, allowed_host)
+        host = _validate_source_url(url, allowed_host, self.allowed_hosts)
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
         self._assert_public_dns(host)
@@ -144,7 +161,12 @@ class KnowledgeHttpClient:
                             f"Source returned unexpected HTTP status {status}"
                         )
                     final_url = str(response.geturl())
-                    if _validate_source_url(final_url, allowed_host) != host:
+                    if (
+                        _validate_source_url(
+                            final_url, allowed_host, self.allowed_hosts
+                        )
+                        != host
+                    ):
                         raise KnowledgeSourceError(
                             "Source response resolved to an unapproved host"
                         )
@@ -206,7 +228,7 @@ class KnowledgeHttpClient:
         try:
             address = ipaddress.ip_address(host)
         except ValueError:
-            if host not in ALLOWED_HOSTS:
+            if host not in self.allowed_hosts:
                 raise KnowledgeSourceError("Knowledge source host is not allowlisted")
             try:
                 results = self.resolver(host, 443, type=socket.SOCK_STREAM)
@@ -228,8 +250,10 @@ class KnowledgeHttpClient:
                 )
 
 
-def _validate_source_url(url: str, allowed_host: str) -> str:
-    if allowed_host not in ALLOWED_HOSTS:
+def _validate_source_url(
+    url: str, allowed_host: str, allowed_hosts: frozenset[str] = ALLOWED_HOSTS
+) -> str:
+    if allowed_host not in allowed_hosts:
         raise KnowledgeSourceError("Knowledge source host is not allowlisted")
     try:
         parsed = urllib.parse.urlsplit(url)

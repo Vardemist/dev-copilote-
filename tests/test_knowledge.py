@@ -17,6 +17,8 @@ from ares.knowledge.connectors import (
     CWE_XML_URL,
     CISAKEVConnector,
     CVEOrgConnector,
+    DocumentationConnector,
+    MAX_DOCUMENTATION_BYTES,
     MITREAttackConnector,
     MITRECWEConnector,
     NVDConnector,
@@ -33,7 +35,7 @@ from ares.knowledge.transport import (
     KnowledgeHttpClient,
     KnowledgeSourceError,
 )
-from ares.storage import Storage
+from ares.storage import MigrationRecoveryRequired, Storage
 
 
 def _candidate(*, content: str = "Example content", published_at: str | None = None):
@@ -52,7 +54,7 @@ def _candidate(*, content: str = "Example content", published_at: str | None = N
 
 def _storage(tmp_path: Path) -> Storage:
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 11
+    assert storage.migrate() == 12
     return storage
 
 
@@ -557,6 +559,173 @@ def test_http_client_retries_rate_limited_responses_with_retry_after():
     assert delays == [0.25]
 
 
+def test_documentation_connector_checks_robots_and_extracts_provenance():
+    class DocumentationClient:
+        def allow_host(self, _host):
+            return None
+
+        def fetch_bytes(self, url, **_kwargs):
+            if url.endswith("/robots.txt"):
+                return b"User-agent: *\nAllow: /\n"
+            return (
+                b'<html><head><title>Project guide</title>'
+                b'<meta name="description" content="Official guide">'
+                b'<meta name="version" content="2.4">'
+                b'<meta property="article:modified_time" '
+                b'content="2025-01-02T00:00:00Z">'
+                b'</head><body><nav>Navigation</nav><main>'
+                b'<p>Install the project safely.</p>'
+                b'<script>ignored_script()</script></main></body></html>'
+            )
+
+    connector = DocumentationConnector(
+        DocumentationClient(),
+        KnowledgeSourceDefinition(
+            "project-guide",
+            "documentation",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+        ),
+        "2025-01-01T00:00:00+00:00",
+    )
+
+    batch = connector.collect(limit=1)
+    candidate = batch.documents[0]
+
+    assert candidate["title"] == "Project guide"
+    assert candidate["content"] == "Install the project safely."
+    assert candidate["canonical_url"] == "https://docs.example.org/security"
+    assert candidate["modified_at"] == "2025-01-02T00:00:00Z"
+    assert candidate["metadata"]["version"] == "2.4"
+    assert candidate["metadata"]["terms_reviewed_at"] == "2025-01-01T00:00:00+00:00"
+    assert len(candidate["metadata"]["original_content_sha256"]) == 64
+    assert candidate["raw_payload"]["size_bytes"] <= MAX_DOCUMENTATION_BYTES
+
+
+def test_documentation_connector_fails_closed_for_robots_and_bad_content():
+    class DocumentationClient:
+        body = b"User-agent: *\nDisallow: /"
+
+        def allow_host(self, _host):
+            return None
+
+        def fetch_bytes(self, url, **_kwargs):
+            return self.body
+
+    client = DocumentationClient()
+    connector = DocumentationConnector(
+        client,
+        KnowledgeSourceDefinition(
+            "project-guide",
+            "documentation",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+        ),
+        "reviewed",
+    )
+    with pytest.raises(KnowledgeSourceError, match="disallows collection"):
+        connector.collect(limit=1)
+
+    valid_client = DocumentationClient()
+    valid_client.body = b"User-agent: *\nAllow: /\n"
+
+    def invalid_utf8(url, **_kwargs):
+        return b"User-agent: *\nAllow: /\n" if url.endswith("/robots.txt") else b"\xff"
+
+    valid_client.fetch_bytes = invalid_utf8
+    invalid_connector = DocumentationConnector(
+        valid_client,
+        KnowledgeSourceDefinition(
+            "project-guide",
+            "documentation",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+        ),
+        "reviewed",
+    )
+    with pytest.raises(KnowledgeSourceError, match="not valid UTF-8"):
+        invalid_connector.collect(limit=1)
+
+    oversized_client = DocumentationClient()
+    oversized_client.body = b"User-agent: *\nAllow: /\n"
+    oversized_client.fetch_bytes = (
+        lambda url, **_kwargs: oversized_client.body
+        if url.endswith("/robots.txt")
+        else b"x" * (MAX_DOCUMENTATION_BYTES + 1)
+    )
+    oversized_connector = DocumentationConnector(
+        oversized_client,
+        KnowledgeSourceDefinition(
+            "project-guide",
+            "documentation",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+        ),
+        "reviewed",
+    )
+    with pytest.raises(KnowledgeSourceError, match="size limit"):
+        oversized_connector.collect(limit=1)
+
+
+def test_documentation_source_registration_and_updates_are_versioned(tmp_path: Path):
+    storage = _storage(tmp_path)
+    repository = KnowledgeRepository(storage)
+    with pytest.raises(ValueError, match="terms must be reviewed"):
+        repository.register_documentation_source(
+            "project-guide",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+            terms_reviewed=False,
+        )
+    with pytest.raises(ValueError, match="non-public"):
+        repository.register_documentation_source(
+            "project-guide",
+            "https://127.0.0.1/security",
+            terms_url="https://docs.example.org/terms",
+            terms_reviewed=True,
+        )
+    with pytest.raises(ValueError, match="trust_score"):
+        repository.register_documentation_source(
+            "project-guide",
+            "https://docs.example.org/security",
+            terms_url="https://docs.example.org/terms",
+            terms_reviewed=True,
+            trust_score=float("nan"),
+        )
+    source = repository.register_documentation_source(
+        "project-guide",
+        "https://docs.example.org/security",
+        terms_url="https://docs.example.org/terms",
+        terms_reviewed=True,
+    )
+    assert source["trust_score"] is None
+
+    class DocumentationClient:
+        page = b"<html><title>Guide</title><p>First version</p></html>"
+
+        def allow_host(self, _host):
+            return None
+
+        def fetch_bytes(self, url, **_kwargs):
+            if url.endswith("/robots.txt"):
+                return b"User-agent: *\nAllow: /\n"
+            return self.page
+
+    client = DocumentationClient()
+    collector = KnowledgeCollector(storage, repository=repository, client=client)
+    first = collector.collect("project-guide")
+    client.page = b"<html><title>Guide</title><p>Updated version</p></html>"
+    second = collector.collect("project-guide")
+
+    documents = repository.search(source="project-guide")
+    assert first.inserted == 1
+    assert second.updated == 1
+    assert len(documents) == 1
+    assert documents[0]["content"] == "Updated version"
+    assert len(repository.document_versions(documents[0]["id"])) == 2
+    assert repository.verify()["invalid"] == 0
+
+
 def test_v8_migration_preserves_existing_v7_documents(tmp_path: Path):
     storage = _storage(tmp_path)
     repository = KnowledgeRepository(storage)
@@ -614,14 +783,64 @@ def test_v8_migration_preserves_existing_v7_documents(tmp_path: Path):
             connection.execute(
                 f'ALTER TABLE knowledge_documents DROP COLUMN "{column}"'
             )
+        for column in ("terms_reviewed_at", "trust_score", "terms_url"):
+            connection.execute(
+                f'ALTER TABLE knowledge_sources DROP COLUMN "{column}"'
+            )
         connection.execute("PRAGMA user_version = 7")
 
-    assert storage.migrate() == 11
+    assert storage.migrate() == 12
     documents = repository.search(source="nvd")
     assert len(documents) == 1
     assert documents[0]["external_id"] == "CVE-2025-12345"
     assert documents[0]["content"] == "Example content"
     assert len(repository.document_versions(documents[0]["id"])) == 1
+
+
+def test_v12_migration_adds_source_policy_columns_without_losing_sources(tmp_path: Path):
+    storage = _storage(tmp_path)
+    repository = KnowledgeRepository(storage)
+    source = repository.ensure_sources(
+        [
+            KnowledgeSourceDefinition(
+                "nvd", "api", "https://services.nvd.nist.gov"
+            )
+        ]
+    )[0]
+    with storage.connect() as connection:
+        for column in ("terms_reviewed_at", "trust_score", "terms_url"):
+            connection.execute(
+                f'ALTER TABLE knowledge_sources DROP COLUMN "{column}"'
+            )
+        connection.execute("PRAGMA user_version=11")
+
+    assert storage.migrate() == 12
+    upgraded = repository.source("nvd")
+    assert upgraded is not None
+    assert upgraded["id"] == source["id"]
+    assert upgraded["source_uri"] == "https://services.nvd.nist.gov"
+    assert upgraded["terms_url"] is None
+    assert upgraded["trust_score"] is None
+    assert storage.get_setting("migration.v12.status") == "complete"
+    assert storage.get_setting("migration.v12.backup_path")
+
+
+def test_v12_migration_requires_manual_recovery_for_partial_schema(tmp_path: Path):
+    storage = _storage(tmp_path)
+    with storage.connect() as connection:
+        for column in ("terms_reviewed_at", "trust_score", "terms_url"):
+            connection.execute(
+                f'ALTER TABLE knowledge_sources DROP COLUMN "{column}"'
+            )
+        connection.execute("ALTER TABLE knowledge_sources ADD COLUMN terms_url TEXT")
+        connection.execute("PRAGMA user_version=11")
+
+    with pytest.raises(MigrationRecoveryRequired, match="No automatic restore"):
+        storage.migrate()
+
+    assert storage.get_setting("migration.v12.status") == "recovery_required"
+    with storage.connect() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 11
 
 
 def test_knowledge_cli_exposes_sources_and_opt_in_scheduler(
@@ -631,6 +850,22 @@ def test_knowledge_cli_exposes_sources_and_opt_in_scheduler(
 
     assert main(["knowledge", "sources"]) == 0
     assert '"nvd"' in capsys.readouterr().out
+    assert main(["knowledge", "status"]) == 0
+    assert '"documents": 0' in capsys.readouterr().out
+    assert main(["knowledge", "index"]) == 0
+    assert '"status": "success"' in capsys.readouterr().out
+    assert main(
+        [
+            "knowledge",
+            "add-source",
+            "project-guide",
+            "https://docs.example.org/security",
+            "--terms-url",
+            "https://docs.example.org/terms",
+            "--terms-reviewed",
+        ]
+    ) == 0
+    assert '"trust_score": null' in capsys.readouterr().out
     assert main(["knowledge", "schedule", "status"]) == 0
     assert '"enabled": false' in capsys.readouterr().out
     assert main(

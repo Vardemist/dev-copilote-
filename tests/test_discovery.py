@@ -282,7 +282,7 @@ def test_migration_preserves_existing_phase1_programs(tmp_path: Path):
 
     database = Storage(database_path)
 
-    assert database.migrate() == 11
+    assert database.migrate() == 12
     with database.connect() as connection:
         row = connection.execute(
             "SELECT name, visibility, program_key FROM programs"

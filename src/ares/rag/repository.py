@@ -22,15 +22,18 @@ _RETRIEVAL_COLUMNS = """
     c.metadata_json AS chunk_metadata_json,
     d.external_id,
     d.document_type,
+    d.content_hash AS document_content_hash,
     d.canonical_url,
     d.origin_uri,
     d.publication_at,
+    d.modified_at,
     d.retrieved_at,
     d.confidence,
     d.verification_status,
     d.metadata_json AS document_metadata_json,
     s.name AS source_name,
-    s.source_uri
+    s.source_uri,
+    s.trust_score AS source_authority_score
 """
 
 
@@ -624,9 +627,12 @@ def _row_result(row: sqlite3.Row) -> dict[str, Any]:
         "external_id": row["external_id"],
         "canonical_url": row["canonical_url"] or row["origin_uri"],
         "document_type": row["document_type"],
+        "document_content_hash": row["document_content_hash"],
         "published_at": row["publication_at"],
+        "modified_at": row["modified_at"],
         "collected_at": row["retrieved_at"],
         "confidence": row["confidence"],
+        "source_authority_score": row["source_authority_score"],
         "verification_status": row["verification_status"],
         "metadata": {**document_metadata, **chunk_metadata},
     }

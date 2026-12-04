@@ -583,9 +583,13 @@ def test_observation_integrity_migration_backfills_without_changing_content(
             ).fetchone()
         )
         connection.execute("ALTER TABLE analysis_observations DROP COLUMN content_hash")
+        for column in ("terms_reviewed_at", "trust_score", "terms_url"):
+            connection.execute(
+                f'ALTER TABLE knowledge_sources DROP COLUMN "{column}"'
+            )
         connection.execute("PRAGMA user_version=10")
 
-    assert storage.migrate() == 11
+    assert storage.migrate() == 12
 
     with storage.connect() as connection:
         after = dict(
@@ -616,6 +620,10 @@ def test_observation_integrity_migration_rolls_back_and_records_failure(
         connection.execute(
             "UPDATE analysis_observations SET cve_ids_json='not-json'"
         )
+        for column in ("terms_reviewed_at", "trust_score", "terms_url"):
+            connection.execute(
+                f'ALTER TABLE knowledge_sources DROP COLUMN "{column}"'
+            )
         connection.execute("PRAGMA user_version=10")
 
     with pytest.raises(json.JSONDecodeError):

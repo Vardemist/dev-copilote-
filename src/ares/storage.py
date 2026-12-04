@@ -466,6 +466,79 @@ class Storage:
                             f"{status_error}"
                         )
                     raise
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 12:
+                source_columns = {
+                    row["name"]
+                    for row in connection.execute(
+                        "PRAGMA table_info(knowledge_sources)"
+                    )
+                }
+                v12_columns = {"terms_url", "trust_score", "terms_reviewed_at"}
+                if source_columns & v12_columns:
+                    row = connection.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key='migration.v12.backup_path'"
+                    ).fetchone()
+                    backup_path = row["value"] if row else None
+                    recovery_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        ("migration.v12.status", "recovery_required", recovery_at),
+                    )
+                    connection.commit()
+                    raise MigrationRecoveryRequired(
+                        "Found an incomplete v12 knowledge source policy migration. "
+                        "No automatic restore was performed. Preserve the active "
+                        "database and verify the recorded v11 backup before manual "
+                        "recovery"
+                        + (f": {backup_path}" if backup_path else ".")
+                    )
+
+                connection.commit()
+                pre_migration = self.backup(self.db_path.parent / "backups")
+                now = datetime.now(timezone.utc).isoformat()
+                for key, value in (
+                    ("migration.v12.backup_path", str(pre_migration)),
+                    ("migration.v12.status", "in_progress"),
+                ):
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now),
+                    )
+                connection.commit()
+
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v12(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                        ("complete", completed_at, "migration.v12.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value = ?, updated_at = ? "
+                            "WHERE key = ?",
+                            ("failed", failed_at, "migration.v12.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v12.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
             return int(connection.execute("PRAGMA user_version").fetchone()[0])
 
     def set_setting(self, key: str, value: str) -> None:
@@ -1564,3 +1637,17 @@ def _migrate_to_v11(connection: sqlite3.Connection) -> None:
             (observation_evidence_hash(dict(row)), row["id"]),
         )
     connection.execute("PRAGMA user_version = 11")
+
+
+def _migrate_to_v12(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "ALTER TABLE knowledge_sources ADD COLUMN terms_url TEXT"
+    )
+    connection.execute(
+        "ALTER TABLE knowledge_sources ADD COLUMN trust_score REAL "
+        "CHECK (trust_score IS NULL OR (trust_score >= 0 AND trust_score <= 1))"
+    )
+    connection.execute(
+        "ALTER TABLE knowledge_sources ADD COLUMN terms_reviewed_at TEXT"
+    )
+    connection.execute("PRAGMA user_version = 12")

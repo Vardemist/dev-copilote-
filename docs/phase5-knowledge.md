@@ -94,7 +94,23 @@ NVD utilise un chevauchement de cinq minutes pour limiter les pertes à la
 frontière temporelle; les changements plus anciens que la fenêtre API de
 120 jours nécessitent une collecte explicite avec une fenêtre acceptée par NVD.
 
-Le schéma SQLite migre de façon additive vers la version 8. La migration
-conserve les documents v7 et crée leur version de référence; sa sauvegarde et
-son mécanisme de récupération sont décrits dans
+La collecte initiale a introduit le schéma SQLite v8. La migration conserve
+les documents v7 et crée leur version de référence; sa sauvegarde et son
+mécanisme de récupération sont décrits dans
 [sqlite-migration-recovery.md](sqlite-migration-recovery.md).
+
+## Extension Knowledge Engine
+
+L'étape Knowledge Engine réutilise ces connecteurs, documents versionnés et
+la recherche locale. Elle ajoute `knowledge status`, `knowledge index` et
+l'enregistrement explicite de pages de documentation. Les pages sont
+collectées une à une après une revue humaine des conditions et après
+vérification de `robots.txt`; aucun crawler n'est utilisé. Un score de
+confiance inconnu reste `null`.
+
+La migration v12 ajoute les conditions d'utilisation, l'horodatage de revue
+et le score de confiance nullable aux sources. Elle est additive et
+transactionnelle; une structure partielle requiert une récupération humaine,
+sans restauration automatique. Voir
+[phase5-knowledge-engine.md](phase5-knowledge-engine.md) pour l'architecture,
+les sources documentaires, les limites et la configuration Ollama.

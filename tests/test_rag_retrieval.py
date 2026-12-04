@@ -49,7 +49,7 @@ def _indexed_repository(
     allow_partial: bool = False,
 ) -> tuple[Storage, RagRepository]:
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 11
+    assert storage.migrate() == 12
     knowledge = KnowledgeRepository(storage)
     source = knowledge.ensure_sources(
         [
@@ -127,6 +127,70 @@ def test_search_prioritizes_exact_identifiers_and_applies_product_filters(tmp_pa
     assert [item.external_id for item in cwe.results] == ["CVE-2025-12345"]
     assert [item.external_id for item in attack.results] == ["CVE-2025-67890"]
     assert not retriever.search("CVE-2025-99999").results
+
+
+def test_retrieval_ranks_by_source_authority_and_flags_cross_source_differences(
+    tmp_path,
+):
+    storage = Storage(tmp_path / "sources.db")
+    storage.migrate()
+    knowledge = KnowledgeRepository(storage)
+    sources = knowledge.ensure_sources(
+        [
+            KnowledgeSourceDefinition(
+                "low-trust", "documentation", "https://docs-a.example.org", trust_score=0.2
+            ),
+            KnowledgeSourceDefinition(
+                "high-trust", "documentation", "https://docs-b.example.org", trust_score=0.9
+            ),
+        ]
+    )
+    processor = KnowledgeProcessor()
+    for source, content in zip(
+        sources,
+        ("Shared advisory details from source A", "Shared advisory details from source B"),
+        strict=True,
+    ):
+        document = processor.normalize(
+            source["id"],
+            source["name"],
+            {
+                "external_id": "CVE-2025-22222",
+                "document_type": "cve",
+                "title": "Shared CVE advisory",
+                "description": "Shared advisory details",
+                "content": content,
+                "canonical_url": f"{source['source_uri']}/CVE-2025-22222",
+                "published_at": "2020-01-01",
+                "modified_at": None,
+                "metadata": {},
+            },
+        ).document
+        assert document is not None
+        knowledge.upsert(document)
+    repository = RagRepository(storage)
+    RagIndexer(repository).index()
+
+    retrieval = RagRetriever(repository).search(
+        "CVE-2025-22222", semantic=False, limit=10
+    )
+    context = build_context(retrieval.results)
+
+    assert retrieval.results[0].source_name == "high-trust"
+    assert retrieval.results[0].source_authority_score == 0.9
+    assert all(result.stale for result in retrieval.results)
+    assert len(retrieval.source_divergences) == 1
+    divergence = retrieval.source_divergences[0]
+    assert divergence["kind"] == "possible_cross_source_difference"
+    assert {item["name"] for item in divergence["sources"]} == {
+        "high-trust",
+        "low-trust",
+    }
+    assert any("Possible differences" in warning for warning in retrieval.warnings)
+    assert any("more than one year old" in warning for warning in retrieval.warnings)
+    assert context.citations[0].modified_at is None
+    assert context.citations[0].source_authority_score == 0.9
+    assert context.citations[0].stale
 
 
 def test_search_returns_semantic_only_matches_when_lexical_terms_do_not_match(
