@@ -396,3 +396,36 @@ ares update history
 ares update rollback
 ares update config
 ```
+
+
+## Phase 6 — Controlled local workflows (first increment)
+
+The first Phase 6 increment adds a manual, local-only workflow that connects
+existing capabilities without introducing new target-side actions:
+
+1. **Preflight** verifies that the program is active, its policy has been
+   explicitly reviewed, and the current scope fingerprint still matches.
+2. **Analysis** runs the existing local analysis against observations already
+   stored for that program.
+3. **Report** writes a JSON or Markdown report locally and records its SHA-256
+   digest.
+
+Workflow runs and step states are persisted in SQLite schema version 13.
+Every run is auditable and can be inspected later. This increment makes no
+network requests to targets, does not launch reconnaissance, does not submit
+reports, and does not schedule background execution.
+
+Commands:
+
+```text
+ares workflow run PROGRAM_ID
+ares workflow run PROGRAM_ID --format json --output C:\\reports\\ares.json
+ares workflow list [--program-id PROGRAM_ID] [--limit 50]
+ares workflow show RUN_ID
+```
+
+The program must have an active status and a current human-reviewed scope
+approval. A scope change invalidates the approval and causes the workflow to
+fail closed. The workflow report is an analysis of locally stored evidence;
+it does not assert that a vulnerability is confirmed. Resume, cancellation,
+and multi-step active operations are not part of this first increment.
