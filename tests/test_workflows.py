@@ -27,6 +27,11 @@ def _program(storage: Storage, *, approved: bool = True) -> int:
             "VALUES (?, 'https://example.test', 'included', 1, 'test', ?)",
             (program_id, now),
         )
+        connection.execute(
+            "INSERT INTO scopes(program_id, rule, rule_type, allowed, source, created_at) "
+            "VALUES (?, 'https://blocked.example.test', 'excluded', 0, 'test', ?)",
+            (program_id, now),
+        )
     if approved:
         ScopeManager(storage).authorize_program(
             program_id,
@@ -62,6 +67,8 @@ def test_workflow_runs_local_steps_and_writes_integrity_hashed_report(tmp_path: 
         "preflight", "analysis", "report"
     ]
     assert all(step["status"] == "completed" for step in result["steps"])
+    scope_snapshot = result["steps"][0]["result"]["approved_scope_rules"]
+    assert {item["rule_type"] for item in scope_snapshot} == {"included", "excluded"}
     report = Path(result["report_path"])
     assert report.is_file()
     assert hashlib.sha256(report.read_bytes()).hexdigest() == result["report_hash"]
