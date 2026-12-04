@@ -251,7 +251,7 @@ class WorkflowService:
     ) -> tuple[dict[str, Any], str]:
         with self.storage.connect() as connection:
             program_row = connection.execute(
-                "SELECT id, name, status, visibility FROM programs WHERE id=?",
+                "SELECT id, name, status, visibility, invitation_valid FROM programs WHERE id=?",
                 (program_id,),
             ).fetchone()
             if program_row is None:
@@ -261,6 +261,10 @@ class WorkflowService:
                 "ORDER BY rule_type, rule",
                 (program_id,),
             ).fetchall()
+        if program_row["status"] != "active":
+            raise WorkflowError("Workflow denied: program is not active")
+        if program_row["visibility"] == "private" and not program_row["invitation_valid"]:
+            raise WorkflowError("Workflow denied: private program invitation is not verified")
         included_rules = [
             row for row in scope_rows
             if row["rule_type"] == "included" and row["allowed"]
