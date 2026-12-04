@@ -433,6 +433,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     learning_history.add_argument("program_id", type=int)
     learning_history.add_argument("--limit", type=int, default=10)
+
+    learning_experience = learning_sub.add_parser("experience", help="Manage long-term experiences")
+    experience_sub = learning_experience.add_subparsers(dest="experience_command", required=True)
+    experience_add = experience_sub.add_parser("add")
+    experience_add.add_argument("experience_type")
+    experience_add.add_argument("description")
+    experience_add.add_argument("--evidence", default="{}")
+    experience_add.add_argument("--confirm-human-review", dest="human_validated", action="store_true")
+    experience_list = experience_sub.add_parser("list")
+    experience_list.add_argument("--validated-only", action="store_true")
+    experience_list.add_argument("--limit", type=int, default=100)
+    learning_sub.add_parser("performance")
+    learning_sub.add_parser("train")
+    monitor = subparsers.add_parser("monitor", help="Monitor public CVE advisories")
+    monitor_sub = monitor.add_subparsers(dest="monitor_command", required=True)
+    monitor_cve = monitor_sub.add_parser("cve")
+    monitor_cve_sub = monitor_cve.add_subparsers(dest="monitor_cve_command", required=True)
+    monitor_cve_sub.add_parser("status")
+    monitor_add = monitor_cve_sub.add_parser("add")
+    monitor_add.add_argument("keyword")
+    monitor_remove = monitor_cve_sub.add_parser("remove")
+    monitor_remove.add_argument("keyword")
+    monitor_config = monitor_cve_sub.add_parser("config")
+    monitor_config.add_argument("--enabled", choices=["enable", "disable"])
+    monitor_config.add_argument("--interval-hours", type=int)
+    monitor_cve_sub.add_parser("run")
+    monitor_cve_sub.add_parser("run-due")
+    subparsers.add_parser("dashboard", help="Show the read-only Phase 7 dashboard")
     return parser
 
 
@@ -735,11 +763,59 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Report generation failed: %s", exc)
             return 1
 
+    if args.command == "monitor":
+        from .adaptive import AdaptiveService
+        service = AdaptiveService(storage)
+        try:
+            command = args.monitor_cve_command
+            if command == "status": result = service.monitor_status()
+            elif command == "add": result = service.watch_keyword(args.keyword)
+            elif command == "remove": result = service.watch_keyword(args.keyword, remove=True)
+            elif command == "config":
+                result = service.configure_monitor(
+                    enabled=(args.enabled == "enable") if args.enabled is not None else None,
+                    interval_hours=args.interval_hours)
+            elif command == "run": result = service.run_cve_monitor(force=True)
+            else: result = service.run_cve_monitor(force=False)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return int(result.get("status") == "partial")
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Monitor error: {exc}", file=sys.stderr)
+            logger.error("CVE monitor failed: %s", exc)
+            return 1
+
+    if args.command == "dashboard":
+        from .adaptive import AdaptiveService
+        try:
+            print(json.dumps(AdaptiveService(storage).dashboard(), indent=2, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Dashboard error: {exc}", file=sys.stderr)
+            logger.error("Dashboard failed: %s", exc)
+            return 1
+
     if args.command == "learning":
+        from .adaptive import AdaptiveService
         from .learning import LearningError, LearningService
 
         service = LearningService(storage)
+        adaptive = AdaptiveService(storage)
         try:
+            if args.learning_command == "experience":
+                if args.experience_command == "add":
+                    result = adaptive.add_experience(args.experience_type, args.description,
+                        evidence=args.evidence, human_validated=args.human_validated)
+                else:
+                    result = adaptive.list_experiences(validated_only=args.validated_only, limit=args.limit)
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return 0
+            if args.learning_command == "performance":
+                print(json.dumps(adaptive.recommendation_performance(), indent=2, ensure_ascii=False))
+                return 0
+            if args.learning_command == "train":
+                result = adaptive.train_recommendation_model()
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                return int(result.get("status") not in {"candidate_created", "insufficient_data", "insufficient_class_balance"})
             if args.learning_command == "feedback":
                 if args.feedback_command == "add":
                     try:

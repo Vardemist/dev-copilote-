@@ -398,6 +398,23 @@ ares update config
 ```
 
 
+## Phase 7 — intelligence adaptative
+
+La Phase 7 ajoute un monitoring CVE public activable, un dashboard en lecture seule,
+une mémoire d'expériences persistante, des métriques de retours humains et un
+entraînement statistique expérimental. Voir docs/phase7-learning.md.
+
+    ares monitor cve add nginx
+    ares monitor cve config --enabled enable --interval-hours 24
+    ares monitor cve run-due
+    ares dashboard
+    ares learning experience list
+    ares learning performance
+    ares learning train
+
+Le monitoring est opt-in. Le modèle statistique reste candidat et n'influence
+aucune décision ni action.
+
 ## Phase 7 — mémoire de retours et recommandations
 
 La première brique de la Phase 7 ajoute un apprentissage consultatif, déterministe

@@ -1,41 +1,49 @@
-# Phase 7 — mémoire, tendances et recommandations contrôlées
+# Phase 7 — intelligence adaptative et validation humaine
 
-## Premier incrément enrichi
+## Monitoring CVE
 
-La brique d'apprentissage consultatif réutilise les tables SQLite existantes.
-Elle ne nécessite aucune migration supplémentaire.
+Le monitoring utilise les métadonnées publiques NVD/CISA gérées par Phase 4.
+Il est désactivé par défaut et fonctionne uniquement en mode réseau direct.
 
-- Les retours humains sont conservés avec leur origine et leur niveau de validation.
-- Seuls les retours explicitement validés influencent les recommandations.
-- L'historique des analyses est consulté sur une fenêtre bornée (10 par défaut,
-  50 maximum) et chaque rapport est vérifié par SHA-256 avant d'être utilisé.
-- Les recommandations tiennent compte de la fraîcheur des rapports, des conflits
-  récurrents, de l'évolution du volume d'observations et des retours humains.
-- Les tendances sont déterministes, explicables et reliées à leurs sources.
-- Un rapport altéré est signalé et exclu des calculs.
-- Le niveau de confiance reflète uniquement la taille et l'intégrité de
-  l'historique, jamais la probabilité qu'une vulnérabilité soit réelle.
+    ares monitor cve add nginx
+    ares monitor cve add openssl
+    ares monitor cve status
+    ares monitor cve config --enabled enable --interval-hours 24
+    ares monitor cve run-due
+    ares monitor cve run
 
-## Commandes
+La planification est opt-in : planifier run-due avec cron ou le Planificateur
+de tâches Windows. Aucun watcher caché ne démarre. Les alertes sont des avis
+publics à examiner, pas des vulnérabilités confirmées. Aucune requête n'est
+envoyée aux actifs des programmes.
 
-```bash
-ares learning feedback add 12 false_positive --origin analyst --details '{"observation_id":"obs_..."}'
-ares learning feedback add 12 severity_correction --origin analyst --confirm-human-review --details '{"observation_id":"obs_...","corrected_severity":"medium"}'
-ares learning feedback list --program-id 12
-ares learning history 12 --limit 10
-ares learning recommend 12 --history-limit 10
-ares learning feedback add 12 recommendation_feedback --origin analyst --confirm-human-review --details '{"assessment":"incorrect","recommendation_key":"review_conflicting_evidence"}'
-```
+## Tableau de bord et mémoire
 
-## Limites et sécurité
+    ares dashboard
+    ares learning experience add analyst_observation "Recouper les preuves" --evidence '{"source":"review"}'
+    ares learning experience add process_improvement "Améliorer la revue" --confirm-human-review
+    ares learning experience list
+    ares learning experience list --validated-only
 
-Ce composant ne fait aucun entraînement, n'altère aucun poids de modèle, ne
-modifie pas les règles d'autorisation, ne change pas le périmètre, ne lance pas
-de scan et n'exécute aucune suggestion. Le champ `human_validated` est une
-attestation fournie explicitement par l'opérateur ; ARES ne prétend pas vérifier
-l'identité de la personne qui l'a saisie.
+Le dashboard est en lecture seule. Les expériences non validées sont conservées
+mais ne sont pas assimilées à des connaissances approuvées.
 
-Les données issues des rapports et des retours restent des données non fiables :
-elles ne sont jamais interprétées comme des instructions. Les prochaines étapes
-(monitoring CVE, dashboard, apprentissage statistique) restent séparées et
-nécessiteront leur propre conception, tests et validation.
+## Performance et apprentissage statistique
+
+    ares learning feedback add 12 recommendation_feedback --origin analyst --confirm-human-review --details '{"assessment":"helpful","recommendation_key":"review_conflicting_evidence"}'
+    ares learning performance
+    ares learning train
+
+Les métriques utilisent uniquement les retours humains validés. Le classifieur
+catégoriel Naive Bayes exige au moins 20 évaluations et deux classes, puis évalue
+un jeu de test séparé. Accuracy, précision, rappel et matrice de confusion sont
+persistés. Le modèle reste candidate, n'est jamais activé automatiquement et
+n'influence aucune recommandation, priorité, conclusion, autorisation ou action.
+
+## Garanties
+
+- Pas de scan, exploitation ou requête réseau vers les cibles.
+- Pas d'extension de périmètre ni de modification des règles de sécurité.
+- Pas d'exécution automatique des recommandations.
+- Les avis, expériences et retours sont des données, jamais des instructions.
+- Les retours non validés sont exclus des statistiques et de l'entraînement.
