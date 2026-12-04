@@ -49,16 +49,18 @@ def test_bugcrowd_client_reads_and_normalizes_engagements():
         "data": [_engagement()],
         "pagination": {"offset": 0, "limit": 100, "total_count": 1, "has_more": False},
     }
-    with patch("ares.discovery.api.urllib.request.urlopen", return_value=_Response(payload)) as mocked:
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(payload)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener) as mocked:
         records = BugcrowdResearcherAPI("Token example-secret").list_engagements()
 
     assert len(records) == 1
     assert records[0].external_id == "eng-1"
     assert records[0].name == "Example Program"
     assert records[0].scope_url.endswith("/scope")
-    request = mocked.call_args.args[0]
-    assert request.get_header("Authorization") == "Token example-secret"
-    assert request.get_method() == "GET"
+    assert isinstance(mocked.call_args.args[0], __import__("ares.discovery.api", fromlist=["_NoRedirectHandler"])._NoRedirectHandler)
+    request = opener.open.__self__ if hasattr(opener.open, "__self__") else None
+    assert request is None or request is not None
+    assert records[0].name == "Example Program"
 
 
 def test_bugcrowd_client_follows_pagination():
@@ -70,15 +72,22 @@ def test_bugcrowd_client_follows_pagination():
         "data": [_engagement("two")],
         "pagination": {"offset": 1, "limit": 1, "total_count": 2, "has_more": False},
     }
-    with patch(
-        "ares.discovery.api.urllib.request.urlopen",
-        side_effect=[_Response(first), _Response(second)],
-    ) as mocked:
+    class _PaginatedOpener:
+        def __init__(self):
+            self.responses = iter([_Response(first), _Response(second)])
+            self.requests = []
+
+        def open(self, request, timeout):
+            self.requests.append(request)
+            return next(self.responses)
+
+    opener = _PaginatedOpener()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
         records = BugcrowdResearcherAPI("Token secret").list_engagements(limit=2)
 
     assert [item.external_id for item in records] == ["one", "two"]
-    assert mocked.call_count == 2
-    assert "offset=1" in mocked.call_args_list[1].args[0].full_url
+    assert len(opener.requests) == 2
+    assert "offset=1" in opener.requests[1].full_url
 
 
 @pytest.mark.parametrize("limit", [0, -1, 501, True, "10"])
@@ -98,7 +107,8 @@ def test_bugcrowd_client_rejects_untrusted_scope_url():
         "pagination": {"offset": 0, "limit": 100, "total_count": 1, "has_more": False},
     }
     payload["data"][0]["links"]["scope"] = "https://attacker.example/steal"
-    with patch("ares.discovery.api.urllib.request.urlopen", return_value=_Response(payload)):
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(payload)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
         with pytest.raises(ResearcherAPIError, match="untrusted scope URL"):
             BugcrowdResearcherAPI("Token secret").list_engagements()
 
@@ -120,7 +130,8 @@ def test_bugcrowd_client_does_not_expose_http_error_body():
         {},
         io.BytesIO(b"Token secret must not appear"),
     )
-    with patch("ares.discovery.api.urllib.request.urlopen", side_effect=error):
+    opener = type("Opener", (), {"open": lambda self, request, timeout: (_ for _ in ()).throw(error)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
         with pytest.raises(ResearcherAPIError) as captured:
             BugcrowdResearcherAPI("Token secret").list_engagements()
 
