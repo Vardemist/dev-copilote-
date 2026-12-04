@@ -80,16 +80,39 @@ class AdaptiveService:
         alerts, errors = [], []
         for keyword in state["watchlist"]:
             try:
-                known = {x["cve_id"] for x in intel.cached_cves()}
+                known = {
+                    item["cve_id"]: item.get("modified_at")
+                    for item in intel.cached_cves()
+                }
                 for record in intel.search_cves(keyword, limit=limit):
-                    if record.cve_id in known:
+                    previous_modified = known.get(record.cve_id)
+                    if record.cve_id in known and previous_modified == record.modified_at:
                         continue
-                    evidence = {"cve_id":record.cve_id,"keyword":keyword,"published_at":record.published_at,
-                        "modified_at":record.modified_at,"cvss_score":record.cvss_score,
-                        "cvss_severity":record.cvss_severity,"known_exploited":record.known_exploited,
-                        "fetched_at":record.fetched_at,"source":"public NVD/CISA metadata"}
-                    self.add_experience("cve_monitor_alert",f"Nouvel avis public : {record.cve_id} pour {keyword}",
-                        evidence=evidence,human_validated=False)
+                    change_type = "new" if record.cve_id not in known else "updated"
+                    evidence = {
+                        "cve_id": record.cve_id,
+                        "keyword": keyword,
+                        "change_type": change_type,
+                        "previous_modified_at": previous_modified,
+                        "published_at": record.published_at,
+                        "modified_at": record.modified_at,
+                        "cvss_score": record.cvss_score,
+                        "cvss_severity": record.cvss_severity,
+                        "known_exploited": record.known_exploited,
+                        "fetched_at": record.fetched_at,
+                        "source": "public NVD/CISA metadata",
+                    }
+                    description = (
+                        f"Nouvel avis public : {record.cve_id} pour {keyword}"
+                        if change_type == "new"
+                        else f"Avis public mis à jour : {record.cve_id} pour {keyword}"
+                    )
+                    self.add_experience(
+                        "cve_monitor_alert",
+                        description,
+                        evidence=evidence,
+                        human_validated=False,
+                    )
                     alerts.append(evidence)
             except (OSError, ValueError, RuntimeError) as exc:
                 errors.append({"keyword":keyword,"error":str(exc)[:500]})
