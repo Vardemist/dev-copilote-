@@ -48,7 +48,7 @@ def test_storage_migration_is_idempotent_and_preserves_user_data(tmp_path: Path)
     storage = _storage(tmp_path)
     storage.set_setting("regression.marker", "preserve-me")
 
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     assert storage.get_setting("regression.marker") == "preserve-me"
 
     with storage.connect() as connection:
