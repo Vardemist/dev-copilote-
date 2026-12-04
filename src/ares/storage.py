@@ -130,6 +130,16 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 """
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """SQLite connection that releases its file handle after a with block."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class Storage:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -137,7 +147,9 @@ class Storage:
         self.connect().close()
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        connection = sqlite3.connect(
+            self.db_path, factory=_ClosingConnection
+        )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
@@ -536,6 +548,112 @@ class Storage:
                         connection.rollback()
                         error.add_note(
                             "Could not persist migration.v12.status=failed: "
+                            f"{status_error}"
+                        )
+                    raise
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version < 13:
+                workflow_tables = {"workflow_runs", "workflow_steps"}
+                existing_workflow_tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                    if row[0] in workflow_tables
+                }
+                if existing_workflow_tables:
+                    status_row = connection.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key='migration.v13.status'"
+                    ).fetchone()
+                    migration_status = status_row["value"] if status_row else None
+                    if existing_workflow_tables == workflow_tables and migration_status == "complete":
+                        required_columns = {
+                            "workflow_runs": {
+                                "id", "program_id", "status", "plan_json",
+                                "scope_fingerprint", "report_path", "report_hash",
+                                "error", "created_at", "updated_at",
+                            },
+                            "workflow_steps": {
+                                "id", "workflow_id", "step_key", "status",
+                                "started_at", "completed_at", "result_json", "error",
+                            },
+                        }
+                        schema_is_complete = all(
+                            required <= {
+                                row["name"] for row in connection.execute(
+                                    f"PRAGMA table_info({table})"
+                                )
+                            }
+                            for table, required in required_columns.items()
+                        )
+                        if schema_is_complete:
+                            # A later migration may be retried after its version
+                            # marker was deliberately reset for recovery/testing.
+                            # Reuse the already completed, validated v13 schema.
+                            connection.execute("PRAGMA user_version = 13")
+                        else:
+                            migration_status = "incomplete_schema"
+                    if migration_status != "complete" or existing_workflow_tables != workflow_tables:
+                        row = connection.execute(
+                            "SELECT value FROM settings "
+                            "WHERE key='migration.v13.backup_path'"
+                        ).fetchone()
+                        backup_path = row["value"] if row else None
+                        recovery_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET "
+                            "value=excluded.value, updated_at=excluded.updated_at",
+                            ("migration.v13.status", "recovery_required", recovery_at),
+                        )
+                        connection.commit()
+                        raise MigrationRecoveryRequired(
+                            "Found incomplete v13 workflow schema objects "
+                            f"({', '.join(sorted(existing_workflow_tables))}). "
+                            "Preserve the active database and verify the recorded "
+                            "v12 backup before manual recovery"
+                            + (f": {backup_path}" if backup_path else ".")
+                        )
+
+                if int(connection.execute("PRAGMA user_version").fetchone()[0]) < 13:
+                    connection.commit()
+                pre_migration = self.backup(self.db_path.parent / "backups")
+                now = datetime.now(timezone.utc).isoformat()
+                for key, value in (
+                    ("migration.v13.backup_path", str(pre_migration)),
+                    ("migration.v13.status", "in_progress"),
+                ):
+                    connection.execute(
+                        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now),
+                    )
+                connection.commit()
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _migrate_to_v13(connection)
+                    completed_at = datetime.now(timezone.utc).isoformat()
+                    connection.execute(
+                        "UPDATE settings SET value=?, updated_at=? WHERE key=?",
+                        ("complete", completed_at, "migration.v13.status"),
+                    )
+                    connection.commit()
+                except Exception as error:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    try:
+                        failed_at = datetime.now(timezone.utc).isoformat()
+                        connection.execute(
+                            "UPDATE settings SET value=?, updated_at=? WHERE key=?",
+                            ("failed", failed_at, "migration.v13.status"),
+                        )
+                        connection.commit()
+                    except sqlite3.Error as status_error:
+                        connection.rollback()
+                        error.add_note(
+                            "Could not persist migration.v13.status=failed: "
                             f"{status_error}"
                         )
                     raise
@@ -1651,3 +1769,46 @@ def _migrate_to_v12(connection: sqlite3.Connection) -> None:
         "ALTER TABLE knowledge_sources ADD COLUMN terms_reviewed_at TEXT"
     )
     connection.execute("PRAGMA user_version = 12")
+
+
+
+def _migrate_to_v13(connection: sqlite3.Connection) -> None:
+    _execute_sql_script(
+        connection,
+        """
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+            id INTEGER PRIMARY KEY,
+            program_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (
+                status IN ('running', 'completed', 'failed', 'cancelled')
+            ),
+            plan_json TEXT NOT NULL,
+            scope_fingerprint TEXT NOT NULL,
+            report_path TEXT,
+            report_hash TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (program_id) REFERENCES programs(id) ON DELETE RESTRICT
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_program_created
+            ON workflow_runs(program_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS workflow_steps (
+            id INTEGER PRIMARY KEY,
+            workflow_id INTEGER NOT NULL,
+            step_key TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (
+                status IN ('pending', 'running', 'completed', 'failed', 'skipped')
+            ),
+            started_at TEXT,
+            completed_at TEXT,
+            result_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT,
+            UNIQUE(workflow_id, step_key),
+            FOREIGN KEY (workflow_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_run
+            ON workflow_steps(workflow_id, id);
+        """
+    )
+    connection.execute("PRAGMA user_version = 13")

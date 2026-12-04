@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from ares.phase3.scope import ScopeManager
+from ares.storage import Storage
+from ares.workflows import WorkflowError, WorkflowService
+
+
+def _program(storage: Storage, *, approved: bool = True) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    with storage.connect() as connection:
+        cursor = connection.execute(
+            "INSERT INTO programs(name, platform, policy_url, status, visibility, "
+            "created_at, updated_at) VALUES ('Workflow test', 'independent', "
+            "'https://policy.example.test', 'active', 'public', ?, ?)",
+            (now, now),
+        )
+        program_id = int(cursor.lastrowid)
+        connection.execute(
+            "INSERT INTO scopes(program_id, rule, rule_type, allowed, source, created_at) "
+            "VALUES (?, 'https://example.test', 'included', 1, 'test', ?)",
+            (program_id, now),
+        )
+        connection.execute(
+            "INSERT INTO scopes(program_id, rule, rule_type, allowed, source, created_at) "
+            "VALUES (?, 'https://blocked.example.test', 'excluded', 0, 'test', ?)",
+            (program_id, now),
+        )
+    if approved:
+        ScopeManager(storage).authorize_program(
+            program_id,
+            policy_reviewed=True,
+            active_allowed=False,
+            note="Reviewed for local workflow tests",
+        )
+    return program_id
+
+
+def test_workflow_requires_approved_current_scope(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    program_id = _program(storage, approved=False)
+    service = WorkflowService(storage, report_dir=tmp_path / "reports")
+
+    with pytest.raises(WorkflowError, match="policy is not approved"):
+        service.run(program_id)
+
+    assert service.list_runs(program_id=program_id) == []
+
+
+def test_workflow_runs_local_steps_and_writes_integrity_hashed_report(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    program_id = _program(storage)
+    service = WorkflowService(storage, report_dir=tmp_path / "reports")
+
+    result = service.run(program_id)
+
+    assert result["status"] == "completed"
+    assert [step["step_key"] for step in result["steps"]] == [
+        "preflight", "analysis", "report"
+    ]
+    assert all(step["status"] == "completed" for step in result["steps"])
+    scope_snapshot = result["steps"][0]["result"]["approved_scope_rules"]
+    assert {item["rule_type"] for item in scope_snapshot} == {"included", "excluded"}
+    report = Path(result["report_path"])
+    assert report.is_file()
+    assert hashlib.sha256(report.read_bytes()).hexdigest() == result["report_hash"]
+    assert "summary" in result["steps"][1]["result"]
+    assert service.get_run(result["id"])["status"] == "completed"
+
+
+def test_workflow_rechecks_scope_fingerprint_before_execution(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    program_id = _program(storage)
+    with storage.connect() as connection:
+        connection.execute(
+            "INSERT INTO scopes(program_id, rule, rule_type, allowed, source, created_at) "
+            "VALUES (?, 'other.example.test', 'excluded', 0, 'test', 'now')",
+            (program_id,),
+        )
+    service = WorkflowService(storage, report_dir=tmp_path / "reports")
+
+    with pytest.raises(WorkflowError, match="scope controls"):
+        service.run(program_id)
+
+
+def test_workflow_history_limit_is_bounded(tmp_path: Path):
+    storage = Storage(tmp_path / "ares.db")
+    storage.migrate()
+    service = WorkflowService(storage)
+
+    with pytest.raises(ValueError, match="history limit"):
+        service.list_runs(limit=501)
+
+
+
+def test_workflow_cli_parser_exposes_manual_commands():
+    from ares.cli import build_parser
+
+    parser = build_parser()
+    run = parser.parse_args(["workflow", "run", "7", "--format", "json"])
+    listing = parser.parse_args(["workflow", "list", "--program-id", "7"])
+    show = parser.parse_args(["workflow", "show", "12"])
+
+    assert (run.workflow_command, run.program_id, run.format) == ("run", 7, "json")
+    assert (listing.workflow_command, listing.program_id) == ("list", 7)
+    assert (show.workflow_command, show.run_id) == ("show", 12)

@@ -49,7 +49,7 @@ def _indexed_repository(
     allow_partial: bool = False,
 ) -> tuple[Storage, RagRepository]:
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     knowledge = KnowledgeRepository(storage)
     source = knowledge.ensure_sources(
         [

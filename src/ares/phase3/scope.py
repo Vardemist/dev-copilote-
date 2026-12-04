@@ -20,8 +20,11 @@ SAFE_TARGET_ACTIONS = frozenset(
         "analyze_tls_observation",
         "http_head",
         "tls_handshake",
+        "active_scan",
     }
 )
+
+ACTIVE_TARGET_ACTIONS = frozenset({"http_head", "tls_handshake", "active_scan"})
 
 
 class ScopeError(ValueError):
@@ -153,6 +156,9 @@ class ScopeManager:
             if action not in SAFE_TARGET_ACTIONS:
                 reason = "action is not in the supported target-operation allowlist"
                 raise ScopeError(reason)
+            if action in ACTIVE_TARGET_ACTIONS and not active:
+                reason = "this action requires active authorization"
+                raise ScopeError(reason)
             parsed_target = _parse_target(target)
             normalized_target = parsed_target.host
             if parsed_target.port is not None:
@@ -241,7 +247,9 @@ class ScopeManager:
                         "per-target active probe rate limit: wait at least "
                         f"{self.ACTIVE_PROBE_INTERVAL.total_seconds():g} seconds"
                     )
-        except (ScopeError, TypeError, ValueError):
+        except ScopeError as exc:
+            reason = str(exc)
+        except (TypeError, ValueError):
             reason = "target or scope could not be safely verified"
 
         self.storage.audit(

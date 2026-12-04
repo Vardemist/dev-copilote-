@@ -288,7 +288,6 @@ class DocumentationConnector:
     client: KnowledgeHttpClient
     definition: KnowledgeSourceDefinition
     terms_reviewed_at: str
-    _robots: RobotFileParser | None = None
 
     def collect(
         self,
@@ -308,27 +307,27 @@ class DocumentationConnector:
             raise KnowledgeSourceError("Documentation source URL has no hostname")
         self.client.allow_host(host)
         robots_url = urlunsplit(("https", host, "/robots.txt", "", ""))
-        if self._robots is None:
-            robots_text = self.client.fetch_bytes(
-                robots_url,
-                allowed_host=host,
-                accepted_mime=("text/plain",),
-                max_bytes=256 * 1024,
-                allow_not_found=True,
-            )
-            robots = RobotFileParser(robots_url)
-            if robots_text is not None:
-                try:
-                    robots_lines = robots_text.decode("utf-8").splitlines()
-                except UnicodeDecodeError as exc:
-                    raise KnowledgeSourceError(
-                        "Documentation robots.txt is not valid UTF-8"
-                    ) from exc
-                robots.parse(robots_lines)
-            else:
-                robots.parse([])
-            self._robots = robots
-        if not self._robots.can_fetch("ARES-Knowledge-Collector", self.definition.source_uri):
+        # Re-fetch robots.txt for every collection. A long-lived connector must
+        # not keep using a stale policy after the site owner changes it.
+        robots_text = self.client.fetch_bytes(
+            robots_url,
+            allowed_host=host,
+            accepted_mime=("text/plain",),
+            max_bytes=256 * 1024,
+            allow_not_found=True,
+        )
+        robots = RobotFileParser(robots_url)
+        if robots_text is not None:
+            try:
+                robots_lines = robots_text.decode("utf-8").splitlines()
+            except UnicodeDecodeError as exc:
+                raise KnowledgeSourceError(
+                    "Documentation robots.txt is not valid UTF-8"
+                ) from exc
+            robots.parse(robots_lines)
+        else:
+            robots.parse([])
+        if not robots.can_fetch("ARES-Knowledge-Collector", self.definition.source_uri):
             raise KnowledgeSourceError(
                 "Documentation source disallows collection in robots.txt"
             )

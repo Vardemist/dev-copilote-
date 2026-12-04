@@ -3,11 +3,10 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Iterable
 
 
 REDACTION_PATTERNS = (
-    re.compile(r"(?i)(authorization|cookie|api[_-]?key|token|password|secret)\s*[:=]\s*\S+"),
+    re.compile(r"(?i)(authorization|cookie|api[_-]?key|token|password|secret)\s*[:=]\s*[^,\r\n;]+"),
 )
 
 
@@ -20,10 +19,9 @@ def redact(value: object) -> str:
 
 class RedactingFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        record.msg = redact(record.msg)
-        if record.args:
-            record.args = tuple(redact(arg) for arg in record.args)
-        return super().format(record)
+        # Format first so secrets passed through %-style arguments are covered.
+        # Redact the rendered output instead of mutating the shared LogRecord.
+        return redact(super().format(record))
 
 
 def configure_logging(log_path: Path) -> logging.Logger:

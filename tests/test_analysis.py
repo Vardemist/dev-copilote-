@@ -589,7 +589,7 @@ def test_observation_integrity_migration_backfills_without_changing_content(
             )
         connection.execute("PRAGMA user_version=10")
 
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
 
     with storage.connect() as connection:
         after = dict(

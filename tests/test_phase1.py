@@ -15,7 +15,7 @@ from ares.storage import MigrationRecoveryRequired, Storage
 
 def test_startup_creates_database(tmp_path: Path):
     storage = Storage(tmp_path / "data" / "ares.db")
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     assert storage.db_path.is_file()
 
 
@@ -59,10 +59,10 @@ def test_ollama_unavailable_is_reported():
 
 def test_knowledge_migration_is_additive_and_backup_is_recorded(tmp_path: Path):
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     storage.set_setting("network_mode", "offline")
 
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     assert storage.get_setting("network_mode") == "offline"
     assert storage.db_path.is_file()
     backup_path = storage.get_setting("migration.v7.backup_path")
@@ -112,7 +112,7 @@ def test_v10_migration_failure_rolls_back_and_can_be_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     storage = Storage(tmp_path / "ares.db")
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     storage.set_setting("migration_test.data", "preserve")
     with storage.connect() as connection:
         for table in (
@@ -178,7 +178,7 @@ def test_v10_migration_failure_rolls_back_and_can_be_retried(
     )
 
     monkeypatch.setattr(storage_module, "_execute_sql_script", execute_sql_script)
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     assert storage.get_setting("migration_test.data") == "preserve"
 
 
@@ -253,7 +253,7 @@ def test_v9_migration_failure_rolls_back_and_can_be_retried(
     assert not ({"rag_chunks", "rag_embeddings", "rag_index_runs"} & tables)
 
     monkeypatch.setattr(storage_module, "_execute_sql_script", execute_sql_script)
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     assert storage.get_setting("migration_test.data") == "preserve"
 
 
@@ -303,7 +303,7 @@ def test_v9_fts_migration_interruption_rolls_back_virtual_table_and_triggers(
     monkeypatch.setattr(
         storage_module, "_execute_sql_script", execute_sql_script
     )
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
 
 
 def test_v9_migration_preserves_existing_v8_documents_and_backup(tmp_path: Path):
@@ -338,7 +338,7 @@ def test_v9_migration_preserves_existing_v8_documents_and_backup(tmp_path: Path)
     with storage.connect() as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
 
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
 
     after = knowledge.search("CVE-2025-12345", source="nvd")[0]
     backup_path = Path(storage.get_setting("migration.v9.backup_path"))
@@ -429,7 +429,7 @@ def test_v7_migration_failure_rolls_back_and_can_be_retried(
     assert not (set(storage_module._V7_TABLES) & tables)
 
     monkeypatch.setattr(storage_module, "_execute_sql_script", execute_sql_script)
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
     assert storage.get_setting("migration_test.data") == "preserve"
     assert storage.get_setting("migration.v7.status") == "complete"
 
@@ -456,7 +456,7 @@ def test_partial_v7_schema_requires_explicit_verified_restore(tmp_path: Path):
 
     storage.restore(backup_path)
     assert storage.get_setting("migration_test.data") == "preserve"
-    assert storage.migrate() == 12
+    assert storage.migrate() == 13
 
 
 def test_restore_rejects_invalid_backup_without_replacing_database(tmp_path: Path):

@@ -396,3 +396,83 @@ ares update history
 ares update rollback
 ares update config
 ```
+
+
+## Phase 7 — intelligence adaptative
+
+La Phase 7 ajoute un monitoring CVE public activable, un dashboard en lecture seule,
+une mémoire d'expériences persistante, des métriques de retours humains et un
+entraînement statistique expérimental. Voir docs/phase7-learning.md.
+
+    ares monitor cve add nginx
+    ares monitor cve config --enabled enable --interval-hours 24
+    ares monitor cve run-due
+    ares dashboard
+    ares learning experience list
+    ares learning performance
+    ares learning train
+    ares learning model approve MODEL_VERSION_ID --confirm-human-review
+
+Le monitoring est opt-in. Le modèle statistique reste candidat et n'influence
+aucune décision ni action.
+
+## Phase 7 — mémoire de retours et recommandations
+
+La première brique de la Phase 7 ajoute un apprentissage consultatif, déterministe
+et local. Les retours sont conservés dans la table SQLite existante
+`learning_feedback` : ils ne modifient ni les modèles, ni les permissions, ni
+les règles de périmètre.
+
+Exemples :
+
+```bash
+ares learning feedback add 12 false_positive --origin analyst --details '{"observation_id":"obs_..."}'
+ares learning feedback add 12 severity_correction --origin analyst --confirm-human-review --details '{"observation_id":"obs_...","corrected_severity":"medium"}'
+ares learning feedback list --program-id 12
+ares learning feedback add 12 recommendation_feedback --origin analyst --confirm-human-review --details '{"assessment":"not_helpful","recommendation_key":"review_conflicting_evidence"}'
+ares learning recommend 12 --history-limit 10
+ares learning history 12 --limit 10
+```
+
+Sans `--confirm-human-review`, un retour reste non validé et n'influence pas les
+recommandations. Les recommandations combinent les derniers rapports d'analyse dont
+l'empreinte est vérifiée, leurs tendances temporelles et les seuls retours
+explicitement validés par un humain. ARES signale les rapports anciens, les
+conflits récurrents et les hausses du volume d'observations. Le niveau de
+confiance décrit uniquement la quantité et l'intégrité de l'historique disponible ;
+ce n'est pas une probabilité qu'une vulnérabilité soit réelle.
+
+Elles sont informatives : ARES n'exécute aucune action, ne modifie aucun périmètre
+et ne transforme jamais une suggestion en autorisation.
+
+## Phase 6 — Controlled local workflows (first increment)
+
+The first Phase 6 increment adds a manual, local-only workflow that connects
+existing capabilities without introducing new target-side actions:
+
+1. **Preflight** verifies that the program is active, its policy has been
+   explicitly reviewed, and the current scope fingerprint still matches.
+2. **Analysis** runs the existing local analysis against observations already
+   stored for that program.
+3. **Report** writes a JSON or Markdown report locally and records its SHA-256
+   digest.
+
+Workflow runs and step states are persisted in SQLite schema version 13.
+Every run is auditable and can be inspected later. This increment makes no
+network requests to targets, does not launch reconnaissance, does not submit
+reports, and does not schedule background execution.
+
+Commands:
+
+```text
+ares workflow run PROGRAM_ID
+ares workflow run PROGRAM_ID --format json --output C:\\reports\\ares.json
+ares workflow list [--program-id PROGRAM_ID] [--limit 50]
+ares workflow show RUN_ID
+```
+
+The program must have an active status and a current human-reviewed scope
+approval. A scope change invalidates the approval and causes the workflow to
+fail closed. The workflow report is an analysis of locally stored evidence;
+it does not assert that a vulnerability is confirmed. Resume, cancellation,
+and multi-step active operations are not part of this first increment.

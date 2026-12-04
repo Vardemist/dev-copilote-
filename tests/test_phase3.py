@@ -569,3 +569,37 @@ def test_program_feed_refresh_keeps_discovered_assets_and_stable_ids(
             )
         }
     assert after == before
+
+
+def test_active_actions_require_active_mode_and_explicit_confirmation(tmp_path: Path):
+    storage, program_id = _database(tmp_path)
+    scope = _approve(storage, program_id, active=True)
+
+    for action in ("http_head", "tls_handshake", "active_scan"):
+        passive_decision = scope.check(
+            program_id,
+            "https://example.test/",
+            action=action,
+            active=False,
+        )
+        assert not passive_decision.allowed
+        assert "requires active authorization" in passive_decision.reason
+
+        unconfirmed_decision = scope.check(
+            program_id,
+            "https://example.test/",
+            action=action,
+            active=True,
+            human_approved=False,
+        )
+        assert not unconfirmed_decision.allowed
+        assert "explicit confirmation" in unconfirmed_decision.reason
+
+        confirmed_decision = scope.check(
+            program_id,
+            "https://example.test/",
+            action=action,
+            active=True,
+            human_approved=True,
+        )
+        assert confirmed_decision.allowed
