@@ -904,6 +904,9 @@ def main(argv: list[str] | None = None) -> int:
                     ).fetchall()
                     included = len(scope_rows)
                     first_scope_rule = scope_rows[0]["rule"] if scope_rows else None
+                invitation_verified = (
+                    program["visibility"] != "private" or bool(program["invitation_valid"])
+                )
                 scope_current = bool(
                     approval and approval["policy_reviewed"] and first_scope_rule
                     and ScopeManager(storage).check(
@@ -925,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
                     "policy_url": program["policy_url"],
                     "included_scope_rules": included,
                     "policy_reviewed": bool(approval and approval["policy_reviewed"]),
+                    "invitation_verified": invitation_verified,
                     "scope_approval_current": scope_current,
                     "platform_connectors": connectors,
                     "planned_steps": [
@@ -941,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ready_for_local_analysis": bool(
                         program["status"] == "active" and included > 0
                         and approval and approval["policy_reviewed"]
-                        and scope_current
+                        and invitation_verified and scope_current
                     ),
                 }, indent=2, ensure_ascii=False))
                 return 0
