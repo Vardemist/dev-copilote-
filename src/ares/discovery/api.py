@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -137,7 +138,11 @@ class BugcrowdResearcherAPI:
         return payload
 
     def _get(
-        self, url: str, *, allow_scope_not_published: bool = False
+        self,
+        url: str,
+        *,
+        allow_scope_not_published: bool = False,
+        _rate_retries: int = 0,
     ) -> dict[str, Any] | None:
         if not _trusted_api_url(url):
             raise ResearcherAPIError("Refusing to send credentials to an untrusted host")
@@ -161,6 +166,24 @@ class BugcrowdResearcherAPI:
                     )
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            if exc.code == 429 and _rate_retries < 2:
+                retry_after = None
+                if exc.headers is not None:
+                    retry_after = exc.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after is not None else 60.0
+                except (TypeError, ValueError):
+                    delay = 60.0
+                if not math.isfinite(delay) or delay < 0:
+                    delay = 60.0
+                # Bugcrowd documents a shared read limit of 60 requests/minute.
+                # Honor Retry-After rather than failing an otherwise valid sync.
+                time.sleep(min(max(delay, 1.0), 120.0))
+                return self._get(
+                    url,
+                    allow_scope_not_published=allow_scope_not_published,
+                    _rate_retries=_rate_retries + 1,
+                )
             # The scope endpoint uses a structured 404 code when no scope is published.
             # Inspect it without ever copying the response body into an exception.
             if allow_scope_not_published and exc.code == 404:

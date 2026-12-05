@@ -214,3 +214,34 @@ def test_bugcrowd_client_rejects_mismatched_scope_id():
     with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
         with pytest.raises(ResearcherAPIError, match="mismatched"):
             BugcrowdResearcherAPI("Token secret").get_engagement_scope("eng-1")
+
+
+def test_bugcrowd_client_retries_rate_limit_using_retry_after():
+    import urllib.error
+
+    from email.message import Message
+
+    payload = {"data": [], "pagination": {"offset": 0, "limit": 100, "total_count": 0, "has_more": False}}
+    calls = {"count": 0}
+    headers = Message()
+    headers["Retry-After"] = "2"
+    rate_error = urllib.error.HTTPError(
+        "https://hacker-api.bugcrowd.com/v1/engagements",
+        429, "Too Many Requests", headers, io.BytesIO(b"rate limited"),
+    )
+
+    class _RateLimitOpener:
+        def open(self, request, timeout):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise rate_error
+            return _Response(payload)
+
+    opener = _RateLimitOpener()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        with patch("ares.discovery.api.time.sleep") as sleep:
+            records = BugcrowdResearcherAPI("Token secret").list_engagements()
+
+    assert records == ()
+    assert calls["count"] == 2
+    sleep.assert_called_once_with(2.0)
