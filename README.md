@@ -347,6 +347,27 @@ Database migrations run through ARES on startup and are recorded by the schema
 version. Qwen remains local and unchanged; check or replace it manually only
 after verifying available disk space and compatibility.
 
+## ARES Desktop
+
+ARES Desktop is an optional PySide6 interface for viewing and navigating the
+existing ARES data and controlled operations.
+
+```bash
+python3 -m pip install -e ".[gui]"
+ares-gui
+```
+
+The GUI does not create a second database or store API secrets. SQLite is
+consulted through read-only connections, and sensitive ARES actions retain the
+engine's authorization and confirmation controls.
+
+Documentation:
+
+- [Architecture](docs/gui-architecture.md)
+- [Installation](docs/gui-installation.md)
+- [Usage](docs/gui-usage.md)
+- [Integration](docs/gui-integration.md)
+
 ## Development setup
 
 Requires Python 3.13 or newer.
