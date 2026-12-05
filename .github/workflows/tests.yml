@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  pytest:
+  test:
     name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -22,46 +22,98 @@ jobs:
             python-version: "3.14"
           - os: windows-latest
             python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.14"
+    env:
+      QT_QPA_PLATFORM: offscreen
     steps:
-      - name: Set Git default branch to avoid init hints
-        run: git config --global init.defaultBranch main
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - name: Install project and test dependencies
-        run: python -m pip install -e ".[test]"
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+      - name: Install project, test, and GUI dependencies
+        run: python -m pip install -e ".[test,gui]"
       - name: Verify installed dependencies
         run: python -m pip check
-      - name: Run complete test suite
-        run: python -m pytest -ra
+      - name: Verify GUI tests are enabled
+        run: python -c "import PySide6; print('PySide6', PySide6.__version__)"
+      - name: Run complete test suite with deprecation warnings treated as errors
+        run: python -W error::DeprecationWarning -m pytest -ra --strict-config --strict-markers
       - name: Compile Python sources and tests
         run: python -m compileall -q src tests
       - name: Check patch whitespace
-        run: git diff --check
+        shell: bash
+        run: |
+          if [[ -n "$GITHUB_BASE_REF" ]]; then
+            git diff --check "origin/$GITHUB_BASE_REF...HEAD"
+          else
+            git diff --check "HEAD^...HEAD"
+          fi
 
-  linux-discovery-hardening:
-    name: Linux discovery and scope regression tests (Python 3.13)
-    runs-on: ubuntu-latest
+  standard-install:
+    name: Standard install without PySide6 on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
-      - name: Set Git default branch to avoid init hints
-        run: git config --global init.defaultBranch main
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: pip
-      - name: Install project and test dependencies
-        run: python -m pip install -e ".[test]"
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+      - name: Install standard ARES package
+        run: python -m pip install .
+      - name: Verify dependencies and headless GUI module imports
+        run: python -c "import importlib.util, ares, ares.gui; assert importlib.util.find_spec('PySide6') is None, 'PySide6 must remain optional'; print('ARES imports without PySide6')"
+      - name: Verify CLI startup
+        run: ares --help
       - name: Verify installed dependencies
         run: python -m pip check
-      - name: Run discovery and scope tests with Python deprecations treated as errors
-        run: >-
-          python -W error::DeprecationWarning -m pytest -ra
-          tests/test_discovery_api.py
-          tests/test_discovery_bugcrowd_sync.py
-          tests/test_discovery.py
-          tests/test_phase3.py
-      - name: Compile Python sources and tests
-        run: python -m compileall -q src tests
+
+  package:
+    name: Build wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+      - name: Install build frontend
+        run: python -m pip install build
+      - name: Build wheel
+        run: python -m build --wheel --outdir dist
+
+  required-checks:
+    name: Required checks
+    if: always()
+    needs: [test, standard-install, package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every required job passed
+        shell: bash
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          STANDARD_INSTALL_RESULT: ${{ needs.standard-install.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          for result in "$TEST_RESULT" "$STANDARD_INSTALL_RESULT" "$PACKAGE_RESULT"; do
+            if [[ "$result" != "success" ]]; then
+              echo "A required CI job did not pass: $result"
+              exit 1
+            fi
+          done
