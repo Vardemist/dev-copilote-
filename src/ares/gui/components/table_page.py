@@ -26,6 +26,7 @@ class TablePage(QWidget):
         layout.addWidget(heading)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Rechercher...")
+        self.search.textChanged.connect(self._apply_search)
         layout.addWidget(self.search)
         self.table = QTableWidget(0, len(self.columns))
         self.table.setHorizontalHeaderLabels(self.columns)
@@ -36,8 +37,23 @@ class TablePage(QWidget):
             QHeaderView.ResizeToContents
         )
         layout.addWidget(self.table)
+        self._rows: list[dict] = []
 
     def set_rows(self, rows: Iterable[dict]) -> None:
+        self._rows = list(rows)
+        self._apply_search()
+
+    def _apply_search(self) -> None:
+        query = self.search.text().casefold()
+        rows = self._rows
+        if query:
+            rows = [
+                row for row in rows
+                if query in " ".join(str(value) for value in row.values()).casefold()
+            ]
+        self._render_rows(rows)
+
+    def _render_rows(self, rows: Iterable[dict]) -> None:
         values = list(rows)
         self.table.setRowCount(len(values))
         for row_index, row in enumerate(values):

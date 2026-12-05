@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QThreadPool
 
 from ares.gui.adapters.ares_adapter import AresAdapter
+from ares.gui.components.table_page import TablePage
 from ares.gui.windows.main_window import MainWindow
 from ares.gui.services.workers import Worker
 from ares.storage import Storage
@@ -97,3 +98,20 @@ def test_worker_reports_success_and_failure(qt_app):
     qt_app.processEvents()
     assert success == [42]
     assert failure == ["RuntimeError: worker failure"]
+
+
+def test_table_page_search_filters_loaded_rows(qt_app):
+    page = TablePage("Programs", ["name", "status"])
+    page.set_rows([
+        {"name": "Example", "status": "active"},
+        {"name": "Another", "status": "paused"},
+    ])
+
+    page.search.setText("paused")
+
+    assert page.table.rowCount() == 1
+    assert page.table.item(0, 0).text() == "Another"
+
+    page.search.clear()
+    assert page.table.rowCount() == 2
+    page.close()

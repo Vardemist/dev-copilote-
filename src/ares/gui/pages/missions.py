@@ -15,20 +15,9 @@ class MissionsPage(TablePage):
              "scope_fingerprint", "report_path", "report_hash"],
         )
         self.loader = loader
-        self.search.textChanged.connect(self._filter)
-        self._rows = []
 
     def refresh(self) -> None:
         try:
-            self._rows = self.loader()
-            self._filter()
+            self.set_rows(self.loader())
         except Exception as exc:
             QMessageBox.critical(self, "Erreur", str(exc))
-
-    def _filter(self) -> None:
-        query = self.search.text().casefold()
-        rows = [
-            row for row in self._rows
-            if query in " ".join(str(value) for value in row.values()).casefold()
-        ]
-        self.set_rows(rows)

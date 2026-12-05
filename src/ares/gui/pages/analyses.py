@@ -18,13 +18,6 @@ class AnalysesPage(TablePage):
 
     def refresh(self) -> None:
         try:
-            rows = self.loader(None, 100)
-            query = self.search.text().casefold()
-            if query:
-                rows = [
-                    row for row in rows
-                    if query in " ".join(str(value) for value in row.values()).casefold()
-                ]
-            self.set_rows(rows)
+            self.set_rows(self.loader(None, 100))
         except Exception as exc:
             QMessageBox.critical(self, "Erreur", str(exc))
