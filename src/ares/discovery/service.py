@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import uuid
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -272,17 +273,16 @@ class DiscoveryService:
                     raw_out = scope["out_of_scope"]
                     redacted = any(
                         str(item.get("value", "")).strip().casefold() == "redacted"
-                        for item in raw_in
+                        for item in (*raw_in, *raw_out)
                     )
                     if not redacted:
                         in_scope = tuple(item["value"].strip() for item in raw_in)
-                    if not any(
-                        str(item.get("value", "")).strip().casefold() == "redacted"
-                        for item in raw_out
-                    ):
                         out_of_scope = tuple(item["value"].strip() for item in raw_out)
-                    if redacted:
+                    else:
+                        # A partially redacted policy is not a usable authorization
+                        # snapshot. Do not mix fresh rules with stale stored rules.
                         scope_available = False
+                        program_status = "scope_unavailable"
                     if not scope_available:
                         program_status = "scope_unavailable"
                 else:
