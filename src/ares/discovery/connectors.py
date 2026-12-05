@@ -23,7 +23,7 @@ class ConnectorDisabledError(RuntimeError):
 
 
 class DisabledPlatformConnector:
-    """A deliberate placeholder when no public discovery API is verified."""
+    """A deliberate placeholder until authenticated researcher API support ships."""
 
     name: str
 
@@ -40,10 +40,10 @@ class HackerOneConnector(DisabledPlatformConnector):
 
     def __init__(self) -> None:
         super().__init__(
-            "The official API documents authenticated customer/workflow resources, "
-            "not a public researcher program-directory endpoint. Public website "
-            "scraping is intentionally not implemented.",
-            "https://api.hackerone.com/",
+            "The official Hacker API documents GET /v1/hackers/programs and requires "
+            "researcher API credentials. The authenticated connector is not yet "
+            "implemented; public website scraping is intentionally not used.",
+            "https://api.hackerone.com/getting-started-hacker-api/",
         )
 
 
@@ -52,10 +52,11 @@ class BugcrowdConnector(DisabledPlatformConnector):
 
     def __init__(self) -> None:
         super().__init__(
-            "The official API requires a provisioned account token and role-based "
-            "access. A public researcher-directory endpoint and its access rules "
-            "could not be verified, so no API requests are made.",
-            "https://docs.bugcrowd.com/api/getting-started/",
+            "Authenticated read-only synchronization is available through "
+            "'ares programs api-sync bugcrowd'. The connector imports published "
+            "scope data but never starts reconnaissance. It requires a researcher "
+            "token and verified identity.",
+            "https://docs.bugcrowd.com/hacker-api/getting-started/",
         )
 
 
@@ -64,10 +65,10 @@ class IntigritiConnector(DisabledPlatformConnector):
 
     def __init__(self) -> None:
         super().__init__(
-            "Intigriti publishes a public program directory, but no official public "
-            "export API or automated access policy could be verified. The connector "
-            "remains disabled; no website scraping is performed.",
-            "https://www.intigriti.com/researchers/bug-bounty-programs",
+            "The Intigriti Researcher API v1 is documented as beta and uses token "
+            "authentication. The authenticated connector is not yet implemented; "
+            "no website scraping is performed.",
+            "https://kb.intigriti.com/en/articles/8529303-intigriti-researcher-api",
         )
 
 

@@ -12,6 +12,7 @@ from .storage import Storage
 
 
 WORKFLOW_STEPS = ("preflight", "analysis", "report")
+MISSION_STEPS = ("preflight", "asset_inventory", "analysis", "report")
 MAX_WORKFLOW_HISTORY = 500
 
 
@@ -28,12 +29,17 @@ class WorkflowService:
         *,
         report_dir: Path | None = None,
         analysis: AnalysisService | None = None,
+        asset_discovery: Any | None = None,
     ) -> None:
         self.storage = storage
         self.report_dir = (
             report_dir or storage.db_path.parent / "reports"
         ).expanduser().resolve()
         self.analysis = analysis or AnalysisService(storage)
+        if asset_discovery is None:
+            from .phase3.assets import AssetDiscovery
+            asset_discovery = AssetDiscovery(storage)
+        self.asset_discovery = asset_discovery
 
     def run(
         self,
@@ -41,6 +47,7 @@ class WorkflowService:
         *,
         report_format: str = "markdown",
         output: Path | None = None,
+        discover_assets: bool = False,
     ) -> dict[str, Any]:
         if report_format not in {"json", "markdown"}:
             raise ValueError("Workflow report format must be json or markdown")
@@ -51,11 +58,16 @@ class WorkflowService:
 
         program, fingerprint = self._preflight(program_id)
         now = _now()
+        steps = MISSION_STEPS if discover_assets else WORKFLOW_STEPS
         plan = {
-            "version": 1,
-            "steps": list(WORKFLOW_STEPS),
+            "version": 2 if discover_assets else 1,
+            "steps": list(steps),
             "execution": "manual",
-            "network_actions": "none",
+            "network_actions": (
+                "passive_dns_and_certificate_transparency"
+                if discover_assets else "none"
+            ),
+            "active_target_probes": False,
             "report_format": report_format,
         }
         with self.storage.connect() as connection:
@@ -72,7 +84,7 @@ class WorkflowService:
                 ),
             )
             run_id = int(cursor.lastrowid)
-            for step in WORKFLOW_STEPS:
+            for step in steps:
                 connection.execute(
                     "INSERT INTO workflow_steps(workflow_id, step_key, status) "
                     "VALUES (?, ?, 'pending')",
@@ -87,12 +99,39 @@ class WorkflowService:
         )
         analysis_run_id: int | None = None
         report_path: Path | None = None
+        inventory_result: Any | None = None
         try:
             self._complete_step(run_id, "preflight", {
                 "program_id": program_id,
                 "scope_fingerprint": fingerprint,
                 "approved_scope_rules": program["scope_rules"],
             })
+
+            if discover_assets:
+                self._start_step(run_id, "asset_inventory")
+                inventory = self.asset_discovery.discover(
+                    program_id,
+                    include_dns=True,
+                    include_certificates=True,
+                )
+                inventory_result = inventory
+                self._complete_step(
+                    run_id,
+                    "asset_inventory",
+                    {
+                        "discovered_count": len(inventory.discovered),
+                        "issues": [
+                            {
+                                "target": issue.target,
+                                "source": issue.source,
+                                "error": issue.error,
+                            }
+                            for issue in inventory.issues
+                        ],
+                        "assets": list(inventory.discovered),
+                        "active_target_probes": 0,
+                    },
+                )
 
             self._start_step(run_id, "analysis")
             analysis_result = self.analysis.run(program_id)
@@ -116,6 +155,50 @@ class WorkflowService:
             report_path = self.analysis.save_report(
                 analysis_run_id, report_format, destination
             )
+            if inventory_result is not None:
+                inventory_summary = {
+                    "discovered_count": len(inventory_result.discovered),
+                    "assets": list(inventory_result.discovered),
+                    "issues": [
+                        {
+                            "target": issue.target,
+                            "source": issue.source,
+                            "error": issue.error,
+                        }
+                        for issue in inventory_result.issues
+                    ],
+                    "active_target_probes": 0,
+                }
+                if report_format == "json":
+                    report_document = json.loads(report_path.read_text(encoding="utf-8"))
+                    report_document["mission"] = {
+                        "asset_inventory": inventory_summary,
+                        "active_target_probes": 0,
+                    }
+                    report_path.write_text(
+                        json.dumps(report_document, indent=2, ensure_ascii=False) + "\\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    asset_lines = [
+                        "",
+                        "## Passive asset inventory",
+                        "",
+                        f"Discovered assets: {inventory_summary['discovered_count']}",
+                        "",
+                        "Active target probes: 0",
+                    ]
+                    for asset in inventory_summary["assets"]:
+                        asset_lines.append(
+                            f"- {asset.get('asset', 'unknown')} "
+                            f"({'in scope' if asset.get('in_scope') else 'out of scope'})"
+                        )
+                    for issue in inventory_summary["issues"]:
+                        asset_lines.append(
+                            f"- Lookup issue for {issue['target']} ({issue['source']}): {issue['error']}"
+                        )
+                    with report_path.open("a", encoding="utf-8") as stream:
+                        stream.write("\\n".join(asset_lines) + "\\n")
             report_hash = hashlib.sha256(
                 report_path.read_bytes()
             ).hexdigest()
@@ -214,7 +297,7 @@ class WorkflowService:
     ) -> tuple[dict[str, Any], str]:
         with self.storage.connect() as connection:
             program_row = connection.execute(
-                "SELECT id, name, status, visibility FROM programs WHERE id=?",
+                "SELECT id, name, status, visibility, invitation_valid FROM programs WHERE id=?",
                 (program_id,),
             ).fetchone()
             if program_row is None:
@@ -224,6 +307,10 @@ class WorkflowService:
                 "ORDER BY rule_type, rule",
                 (program_id,),
             ).fetchall()
+        if program_row["status"] != "active":
+            raise WorkflowError("Workflow denied: program is not active")
+        if program_row["visibility"] == "private" and not program_row["invitation_valid"]:
+            raise WorkflowError("Workflow denied: private program invitation is not verified")
         included_rules = [
             row for row in scope_rows
             if row["rule_type"] == "included" and row["allowed"]

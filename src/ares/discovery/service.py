@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import uuid
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from ..storage import Storage
 
 DEFAULT_INTERVAL_HOURS = 6
 STALE_LOCK_AFTER = timedelta(hours=1)
+BUGCROWD_SOURCE_URI = "bugcrowd-api://engagements"
 _PROCESS_LOCK = threading.Lock()
 
 
@@ -61,6 +63,27 @@ class DiscoveryService:
             ).fetchone()
         return int(row["id"])
 
+    def register_bugcrowd_source(self) -> int:
+        """Register the opt-in authenticated Bugcrowd researcher API source."""
+        now = now_utc()
+        with self.storage.connect() as connection:
+            connection.execute(
+                "INSERT INTO discovery_sources(name, source_type, source_uri, added_at) "
+                "VALUES ('Bugcrowd Researcher API', 'bugcrowd-api', ?, ?) "
+                "ON CONFLICT(source_uri) DO UPDATE SET enabled=1, name=excluded.name",
+                (BUGCROWD_SOURCE_URI, now),
+            )
+            row = connection.execute(
+                "SELECT id FROM discovery_sources WHERE source_uri=?",
+                (BUGCROWD_SOURCE_URI,),
+            ).fetchone()
+        return int(row["id"])
+
+    def sync_bugcrowd(self) -> list[SyncResult]:
+        """Enable and immediately synchronize the authenticated Bugcrowd source."""
+        source_id = self.register_bugcrowd_source()
+        return self.sync_all(source_id)
+
     def list_sources(self) -> list[sqlite3.Row]:
         with self.storage.connect() as connection:
             return list(
@@ -82,13 +105,21 @@ class DiscoveryService:
                 for source in sources:
                     if not source["enabled"]:
                         continue
-                    connector = LocalJsonConnector(
-                        Path(source["source_uri"]), source["name"]
-                    )
-                    results.append(self._sync_local_source(source, connector))
+                    if source["source_type"] == "bugcrowd-api":
+                        results.append(self._sync_bugcrowd_source(source))
+                    else:
+                        connector = LocalJsonConnector(
+                            Path(source["source_uri"]), source["name"]
+                        )
+                        results.append(self._sync_local_source(source, connector))
 
                 if source_id is None:
+                    enabled_sources = {
+                        row["source_type"] for row in self.list_sources() if row["enabled"]
+                    }
                     for connector in platform_connectors():
+                        if connector.name == "bugcrowd" and "bugcrowd-api" in enabled_sources:
+                            continue
                         results.append(
                             self._record_disabled_connector(
                                 connector.name, connector.reason
@@ -203,6 +234,149 @@ class DiscoveryService:
                 ).fetchall()
             )
 
+    def _sync_bugcrowd_source(self, source: sqlite3.Row) -> SyncResult:
+        from .api import BugcrowdResearcherAPI
+        from ..secrets import SecretStore
+
+        started = now_utc()
+        with self.storage.connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO sync_runs(source_name, started_at, status) "
+                "VALUES (?, ?, 'running')",
+                (source["name"], started),
+            )
+            run_id = int(cursor.lastrowid)
+        try:
+            token = SecretStore().get("researcher_api:bugcrowd:token")
+            if not token:
+                raise ValueError(
+                    "No Bugcrowd API token configured; run: ares credentials set bugcrowd"
+                )
+            client = BugcrowdResearcherAPI(token)
+            engagements = client.list_engagements(limit=500)
+            programs: list[Program] = []
+            for engagement in engagements:
+                scope = client.get_engagement_scope(engagement.external_id)
+                state = (engagement.state or "").strip().casefold()
+                if state in {"launched", "in_progress"}:
+                    program_status = "active"
+                elif state in {"launch_paused", "in_progress_paused", "paused"}:
+                    program_status = "paused"
+                else:
+                    program_status = "unknown"
+
+                in_scope: tuple[str, ...] | None = None
+                out_of_scope: tuple[str, ...] | None = None
+                scope_available = scope is not None
+                if scope is not None:
+                    raw_in = scope["in_scope"]
+                    raw_out = scope["out_of_scope"]
+                    redacted = any(
+                        str(item.get("value", "")).strip().casefold() == "redacted"
+                        for item in (*raw_in, *raw_out)
+                    )
+                    if not redacted:
+                        in_scope = tuple(item["value"].strip() for item in raw_in)
+                        out_of_scope = tuple(item["value"].strip() for item in raw_out)
+                    else:
+                        # A partially redacted policy is not a usable authorization
+                        # snapshot. Do not mix fresh rules with stale stored rules.
+                        scope_available = False
+                        program_status = "scope_unavailable"
+                    if not scope_available:
+                        program_status = "scope_unavailable"
+                else:
+                    program_status = "scope_unavailable"
+
+                # An unpublished or redacted policy is an explicit absence of
+                # usable authorization data. Clear previously imported rules
+                # instead of leaving stale targets visible in the scope catalog.
+                if not scope_available:
+                    in_scope = ()
+                    out_of_scope = ()
+
+                slug = engagement.code.strip() if engagement.code else ""
+                path_part = urllib.parse.quote(slug or engagement.external_id, safe="")
+                official_url = f"https://bugcrowd.com/{path_part}"
+                policy_metadata = {
+                    "source": "Bugcrowd Hacker API v1",
+                    "scope_available": scope_available,
+                    "scope_last_updated_at": scope.get("last_updated_at") if scope else None,
+                    "vrt_version": scope.get("vrt_version") if scope else None,
+                    "vrt_exclusions": scope.get("vrt_exclusions", []) if scope else [],
+                    "safe_harbor_status": engagement.safe_harbor_status,
+                    "engagement_state": engagement.state,
+                    "industry": engagement.industry,
+                    "scope_note": (
+                        "Scope is unpublished or redacted; authorization is blocked."
+                        if not scope_available else None
+                    ),
+                }
+                programs.append(
+                    Program(
+                        external_id=engagement.external_id,
+                        name=engagement.name,
+                        company=engagement.industry,
+                        platform="bugcrowd",
+                        official_url=official_url,
+                        description=engagement.tagline,
+                        status=program_status,
+                        program_type=engagement.engagement_type,
+                        visibility="unknown",
+                        in_scope=in_scope,
+                        out_of_scope=out_of_scope,
+                        access_conditions=json.dumps(
+                            policy_metadata, ensure_ascii=False, sort_keys=True
+                        ),
+                        invitation_valid=False,
+                        source_created_at=engagement.created_at,
+                        source_updated_at=engagement.updated_at,
+                        provenance=BUGCROWD_SOURCE_URI,
+                    )
+                )
+
+            feed = FeedResult(
+                programs=tuple(programs),
+                source_name=source["name"],
+                provenance=BUGCROWD_SOURCE_URI,
+                # The API is capped at 500 records here. Never infer that unseen
+                # programs were removed from the account based on a partial snapshot.
+                complete_snapshot=False,
+            )
+            counts = self._apply_feed(feed, source_id=int(source["id"]))
+            completed = now_utc()
+            with self.storage.connect() as connection:
+                connection.execute(
+                    "UPDATE sync_runs SET completed_at=?, status='success', "
+                    "discovered=?, inserted=?, updated=?, unchanged=?, scope_changes=? "
+                    "WHERE id=?",
+                    (completed, len(programs), *counts, run_id),
+                )
+                connection.execute(
+                    "UPDATE discovery_sources SET last_attempt_at=?, last_success_at=?, "
+                    "last_status='success', last_error=NULL WHERE id=?",
+                    (completed, completed, source["id"]),
+                )
+            return SyncResult(
+                source_name=source["name"], status="success", discovered=len(programs),
+                inserted=counts[0], updated=counts[1], unchanged=counts[2],
+                scope_changes=counts[3],
+            )
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            completed = now_utc()
+            error = str(exc)[:2_000]
+            with self.storage.connect() as connection:
+                connection.execute(
+                    "UPDATE sync_runs SET completed_at=?, status='failed', error=? WHERE id=?",
+                    (completed, error, run_id),
+                )
+                connection.execute(
+                    "UPDATE discovery_sources SET last_attempt_at=?, last_status='failed', "
+                    "last_error=? WHERE id=?",
+                    (completed, error, source["id"]),
+                )
+            return SyncResult(source_name=source["name"], status="failed", error=error)
+
     def _sync_local_source(
         self, source: sqlite3.Row, connector: LocalJsonConnector
     ) -> SyncResult:
@@ -297,6 +471,11 @@ class DiscoveryService:
                     fetched_at=fetched_at,
                 )
                 seen_program_ids.add(program_id)
+                if feed.provenance == BUGCROWD_SOURCE_URI:
+                    connection.execute(
+                        "UPDATE programs SET source_connector='bugcrowd-api' WHERE id=?",
+                        (program_id,),
+                    )
                 if result == "inserted":
                     inserted += 1
                 elif result == "updated":

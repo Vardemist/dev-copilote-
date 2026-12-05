@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     scope_authorize.add_argument(
         "--invitation-verified",
         action="store_true",
-        help="Confirm a valid invitation for a private program",
+        help="Confirm access; required for private or unknown-visibility programs",
     )
     scope_authorize.add_argument("--note", required=True)
     scope_check = scope_sub.add_parser("check", help="Check one target against scope")
@@ -325,11 +325,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rag_sub.add_parser("verify", help="Verify indexed passages and embeddings")
 
+    credentials = subparsers.add_parser(
+        "credentials", help="Manage researcher API tokens in the operating-system keyring"
+    )
+    credentials_sub = credentials.add_subparsers(
+        dest="credentials_command", required=True
+    )
+    credentials_set = credentials_sub.add_parser("set", help="Store a researcher API token securely")
+    credentials_set.add_argument("platform", choices=["bugcrowd"])
+    credentials_delete = credentials_sub.add_parser("delete", help="Delete a stored API token")
+    credentials_delete.add_argument("platform", choices=["bugcrowd"])
+    credentials_status = credentials_sub.add_parser("status", help="Check whether a token is configured")
+    credentials_status.add_argument("platform", choices=["bugcrowd"])
+
     programs = subparsers.add_parser("programs", help="Discover and manage programs")
     programs_sub = programs.add_subparsers(dest="programs_command", required=True)
     discover = programs_sub.add_parser("discover", help="Discover from registered feeds")
     discover.add_argument("--file", type=Path, help="Register and read a local JSON feed")
     discover.add_argument("--name", help="Name this local feed")
+    api_preview = programs_sub.add_parser(
+        "api-preview", help="Preview engagements available through an authenticated researcher API"
+    )
+    api_preview.add_argument("platform", choices=["bugcrowd"])
+    api_preview.add_argument("--limit", type=int, default=100)
+    api_sync = programs_sub.add_parser(
+        "api-sync", help="Synchronize authenticated researcher API programs and published scope"
+    )
+    api_sync.add_argument("platform", choices=["bugcrowd"])
     listing = programs_sub.add_parser("list", help="List stored programs")
     listing.add_argument("--platform")
     search = programs_sub.add_parser("search", help="Search stored programs")
@@ -388,6 +410,27 @@ def build_parser() -> argparse.ArgumentParser:
     workflow_list.add_argument("--limit", type=int, default=50)
     workflow_show = workflow_sub.add_parser("show", help="Show one workflow run")
     workflow_show.add_argument("run_id", type=int)
+
+    mission = subparsers.add_parser(
+        "mission", help="Plan or run a controlled Bug Bounty analysis mission"
+    )
+    mission_sub = mission.add_subparsers(dest="mission_command", required=True)
+    mission_plan = mission_sub.add_parser(
+        "plan", help="Inspect readiness and planned steps without network activity"
+    )
+    mission_plan.add_argument("program_id", type=int)
+    mission_run = mission_sub.add_parser(
+        "run", help="Run local analysis and reporting for an approved program"
+    )
+    mission_run.add_argument("program_id", type=int)
+    mission_run.add_argument("--format", choices=["json", "markdown"], default="markdown")
+    mission_run.add_argument("--output", type=Path)
+    mission_run.add_argument(
+        "--confirm-passive-discovery",
+        action="store_true",
+        help="Explicitly allow scoped DNS and public certificate-transparency lookups",
+    )
+
     learning = subparsers.add_parser(
         "learning", help="Store human feedback and inspect advisory recommendations"
     )
@@ -865,6 +908,97 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Learning operation failed: %s", exc)
             return 1
 
+    if args.command == "mission":
+        from .workflows import WorkflowError, WorkflowService
+
+        service = WorkflowService(storage, report_dir=settings.home / "reports")
+        try:
+            if args.mission_command == "plan":
+                program = DiscoveryService(storage).get_program(args.program_id)
+                if program is None:
+                    raise ValueError(f"Unknown program id: {args.program_id}")
+                approval = ScopeManager(storage).approval(args.program_id)
+                with storage.connect() as connection:
+                    scope_rows = connection.execute(
+                        "SELECT rule FROM scopes WHERE program_id=? "
+                        "AND rule_type='included' AND allowed=1 ORDER BY rule",
+                        (args.program_id,),
+                    ).fetchall()
+                    included = len(scope_rows)
+                    first_scope_rule = scope_rows[0]["rule"] if scope_rows else None
+                invitation_verified = (
+                    program["visibility"] != "private" or bool(program["invitation_valid"])
+                )
+                scope_current = bool(
+                    approval and approval["policy_reviewed"] and first_scope_rule
+                    and ScopeManager(storage).check(
+                        args.program_id,
+                        first_scope_rule,
+                        action="passive_recon",
+                        active=False,
+                    ).allowed
+                )
+                connectors = [
+                    {
+                        "platform": "hackerone",
+                        "status": "api_documented_credentials_required",
+                        "endpoint": "GET https://api.hackerone.com/v1/hackers/programs",
+                        "credentials": "Hacker API username and token",
+                    },
+                    {
+                        "platform": "bugcrowd",
+                        "status": "api_documented_credentials_required",
+                        "endpoint": "GET https://hacker-api.bugcrowd.com/v1/engagements",
+                        "credentials": "Hacker API token and verified researcher identity",
+                    },
+                    {
+                        "platform": "intigriti",
+                        "status": "researcher_api_beta_credentials_required",
+                        "endpoint": "Researcher API v1",
+                        "credentials": "Researcher personal access token",
+                    },
+                ]
+                print(json.dumps({
+                    "program_id": args.program_id,
+                    "program": program["name"],
+                    "status": program["status"],
+                    "policy_url": program["policy_url"],
+                    "included_scope_rules": included,
+                    "policy_reviewed": bool(approval and approval["policy_reviewed"]),
+                    "invitation_verified": invitation_verified,
+                    "scope_approval_current": scope_current,
+                    "platform_connectors": connectors,
+                    "planned_steps": [
+                        "preflight",
+                        *(
+                            ["passive_asset_inventory"]
+                            if storage.get_setting("network_mode", "direct") == "direct"
+                            else ["passive_asset_inventory_skipped_network_mode"]
+                        ),
+                        "local_analysis",
+                        "local_report",
+                    ],
+                    "active_target_probes": "not part of automatic mission execution",
+                    "ready_for_local_analysis": bool(
+                        program["status"] == "active" and included > 0
+                        and approval and approval["policy_reviewed"]
+                        and invitation_verified and scope_current
+                    ),
+                }, indent=2, ensure_ascii=False))
+                return 0
+            result = service.run(
+                args.program_id,
+                report_format=args.format,
+                output=args.output,
+                discover_assets=args.confirm_passive_discovery,
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            print(f"Mission error: {exc}", file=sys.stderr)
+            logger.error("Mission operation failed: %s", exc)
+            return 1
+
     if args.command == "workflow":
         from .workflows import WorkflowError, WorkflowService
 
@@ -1316,9 +1450,75 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("RAG operation failed: %s", exc)
             return 1
 
+    if args.command == "credentials":
+        from getpass import getpass
+        from .secrets import SecretStore
+
+        try:
+            secret_name = f"researcher_api:{args.platform}:token"
+            secrets = SecretStore()
+            if args.credentials_command == "set":
+                token = getpass(f"{args.platform.title()} researcher API token: ").strip()
+                if not token:
+                    raise ValueError("An empty API token cannot be stored")
+                secrets.set(secret_name, token)
+                print(f"{args.platform.title()} API token stored in the OS keyring")
+            elif args.credentials_command == "delete":
+                if secrets.get(secret_name) is None:
+                    print(f"{args.platform.title()} API token was not configured")
+                else:
+                    secrets.delete(secret_name)
+                    print(f"{args.platform.title()} API token deleted")
+            else:
+                print(
+                    f"{args.platform.title()} API token: "
+                    f"{'configured' if secrets.get(secret_name) else 'not configured'}"
+                )
+            return 0
+        except Exception as exc:
+            print(f"Credential error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            logger.error("Credential operation failed: %s", type(exc).__name__)
+            return 1
+
     if args.command == "programs":
         service = DiscoveryService(storage)
         try:
+            if args.programs_command == "api-sync":
+                if args.platform != "bugcrowd":
+                    raise ValueError("Unsupported researcher API platform")
+                return int(not _print_sync_results(service.sync_bugcrowd()))
+            if args.programs_command == "api-preview":
+                from .discovery.api import BugcrowdResearcherAPI
+                from .secrets import SecretStore
+
+                token = SecretStore().get("researcher_api:bugcrowd:token")
+                if not token:
+                    raise ValueError(
+                        "No Bugcrowd token configured. Run: ares credentials set bugcrowd"
+                    )
+                records = BugcrowdResearcherAPI(token).list_engagements(limit=args.limit)
+                print(json.dumps(
+                    {
+                        "platform": "bugcrowd",
+                        "mode": "read_only_preview",
+                        "count": len(records),
+                        "engagements": [
+                            {
+                                "id": item.external_id,
+                                "name": item.name,
+                                "code": item.code,
+                                "state": item.state,
+                                "type": item.engagement_type,
+                                "updated_at": item.updated_at,
+                                "scope_available": bool(item.scope_url),
+                            }
+                            for item in records
+                        ],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ))
+                return 0
             if args.programs_command == "discover":
                 source_id = None
                 if args.file:

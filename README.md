@@ -398,11 +398,41 @@ ares update config
 ```
 
 
-## Phase 7 — intelligence adaptative
+## Phase 7 — intelligence adaptative et missions contrôlées
 
 La Phase 7 ajoute un monitoring CVE public activable, un dashboard en lecture seule,
 une mémoire d'expériences persistante, des métriques de retours humains et un
-entraînement statistique expérimental. Voir docs/phase7-learning.md.
+entraînement statistique expérimental. Elle ajoute aussi un premier orchestrateur
+de missions Bug Bounty : vérification du programme et du périmètre, inventaire
+passif facultatif, analyse locale des preuves existantes et rapport local.
+Voir [docs/phase7-learning.md](docs/phase7-learning.md) et
+[docs/phase7-missions.md](docs/phase7-missions.md).
+
+```text
+ares mission plan PROGRAM_ID
+ares mission run PROGRAM_ID
+ares mission run PROGRAM_ID --confirm-passive-discovery
+```
+
+La découverte passive DNS/Certificate Transparency exige une option explicite.
+Aucun test actif de cible n'est lancé par une mission. Les contrôles actifs
+restent des commandes séparées avec autorisation et confirmation humaines.
+Les APIs chercheurs HackerOne, Bugcrowd et Intigriti sont documentées. Un premier
+client Bugcrowd en lecture seule permet de vérifier le jeton et de prévisualiser
+les engagements accessibles ; l'import/synchronisation vers le catalogue local et
+la récupération des périmètres restent à intégrer. Les connecteurs HackerOne et
+Intigriti restent à implémenter. Les jetons sont stockés dans le trousseau du
+système d'exploitation, jamais dans le dépôt ou la base SQLite.
+
+```text
+ares credentials set bugcrowd
+ares credentials status bugcrowd
+ares programs api-preview bugcrowd --limit 100
+ares credentials delete bugcrowd
+```
+
+La prévisualisation est strictement en lecture seule. Elle n'ajoute pas encore
+les engagements à la base ARES et ne déclenche aucune reconnaissance.
 
     ares monitor cve add nginx
     ares monitor cve config --enabled enable --interval-hours 24
@@ -476,3 +506,18 @@ approval. A scope change invalidates the approval and causes the workflow to
 fail closed. The workflow report is an analysis of locally stored evidence;
 it does not assert that a vulnerability is confirmed. Resume, cancellation,
 and multi-step active operations are not part of this first increment.
+
+
+### Bugcrowd Researcher API synchronization
+
+Configure a Bugcrowd researcher token (the complete Authorization value, including its `Token ` prefix) in the operating-system keyring:
+
+```bash
+ares credentials set bugcrowd
+ares programs api-preview bugcrowd --limit 100
+ares programs api-sync bugcrowd
+```
+
+The synchronization imports up to 500 engagements and fetches each published scope using the read-only Hacker API. Included and excluded target values are stored separately; VRT exclusions and scope metadata are retained as policy metadata. Programs whose scope is unpublished or redacted are marked `scope_unavailable` and cannot pass ARES authorization checks. Unknown engagement states are not promoted to active. The API does not expose a reliable public/private visibility field, so Bugcrowd programs are imported with unknown visibility and require explicit access confirmation (`ares scope authorize PROGRAM_ID --confirm-policy-review --invitation-verified --note ...`) before they can be used. This is intentionally conservative. No reconnaissance, scanning, or submission is started by synchronization.
+
+The Bugcrowd source is registered as an enabled discovery source after the explicit `api-sync` command, so the existing ARES synchronization watcher can refresh it on subsequent cycles. Synchronization is read-only and bounded to 500 engagements per run; unseen records are never automatically deleted or marked inactive based on a truncated snapshot.
