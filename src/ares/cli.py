@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     scope_authorize.add_argument(
         "--invitation-verified",
         action="store_true",
-        help="Confirm a valid invitation for a private program",
+        help="Confirm access; required for private or unknown-visibility programs",
     )
     scope_authorize.add_argument("--note", required=True)
     scope_check = scope_sub.add_parser("check", help="Check one target against scope")

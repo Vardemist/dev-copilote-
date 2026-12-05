@@ -479,3 +479,36 @@ def test_cli_accepts_bugcrowd_api_sync():
     args = build_parser().parse_args(["programs", "api-sync", "bugcrowd"])
     assert args.programs_command == "api-sync"
     assert args.platform == "bugcrowd"
+
+
+def test_bugcrowd_unknown_visibility_requires_explicit_access_confirmation(tmp_path: Path):
+    from ares.phase3.scope import ScopeError, ScopeManager
+
+    database = Storage(tmp_path / "ares.db")
+    database.migrate()
+    feed_path = tmp_path / "bugcrowd.json"
+    _feed(feed_path, [_program(
+        external_id="bc-access", platform="bugcrowd",
+        official_url="https://bugcrowd.com/example", visibility="unknown",
+        in_scope=["app.example.com"], out_of_scope=[],
+    )])
+    discovery = DiscoveryService(database)
+    source_id = discovery.register_local_feed(feed_path)
+    discovery.sync_all(source_id)
+    manager = ScopeManager(database)
+
+    try:
+        manager.authorize_program(
+            1, policy_reviewed=True, note="Reviewed official program policy"
+        )
+    except ScopeError as exc:
+        assert "unknown-visibility" in str(exc)
+    else:
+        raise AssertionError("Bugcrowd access was approved without explicit confirmation")
+
+    manager.authorize_program(
+        1, policy_reviewed=True, note="Reviewed official program policy",
+        invitation_verified=True,
+    )
+    decision = manager.check(1, "app.example.com")
+    assert decision.allowed is True

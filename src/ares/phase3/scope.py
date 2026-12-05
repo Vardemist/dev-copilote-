@@ -74,19 +74,23 @@ class ScopeManager:
             raise ScopeError("Approver name is invalid")
         with self.storage.connect() as connection:
             program = connection.execute(
-                "SELECT id, name, status, visibility FROM programs WHERE id=?",
+                "SELECT id, name, status, visibility, platform FROM programs WHERE id=?",
                 (program_id,),
             ).fetchone()
             if program is None:
                 raise ScopeError(f"Unknown program id: {program_id}")
             if str(program["status"]).casefold() != "active":
                 raise ScopeError("Only programs with an active status can be approved")
-            if (
+            requires_access_confirmation = (
                 str(program["visibility"]).casefold() == "private"
-                and not invitation_verified
-            ):
+                or (
+                    str(program["platform"]).casefold() == "bugcrowd"
+                    and str(program["visibility"]).casefold() != "public"
+                )
+            )
+            if requires_access_confirmation and not invitation_verified:
                 raise ScopeError(
-                    "Private programs require an explicitly verified invitation"
+                    "Private or unknown-visibility programs require explicit access verification"
                 )
             rules = connection.execute(
                 "SELECT rule, rule_type, allowed FROM scopes WHERE program_id=? "
@@ -168,7 +172,7 @@ class ScopeManager:
                 raise ScopeError(reason)
             with self.storage.connect() as connection:
                 program = connection.execute(
-                    "SELECT id, name, status, visibility FROM programs WHERE id=?",
+                    "SELECT id, name, status, visibility, platform FROM programs WHERE id=?",
                     (program_id,),
                 ).fetchone()
                 if program is None:
@@ -188,10 +192,16 @@ class ScopeManager:
                     ):
                         reason = "program scope changed since policy approval"
                     elif (
-                        str(program["visibility"]).casefold() == "private"
+                        (
+                            str(program["visibility"]).casefold() == "private"
+                            or (
+                                str(program["platform"]).casefold() == "bugcrowd"
+                                and str(program["visibility"]).casefold() != "public"
+                            )
+                        )
                         and not approval["invitation_verified"]
                     ):
-                        reason = "private-program invitation is not verified"
+                        reason = "private or unknown-visibility program access is not verified"
                     else:
                         rules = connection.execute(
                             "SELECT rule, rule_type, allowed FROM scopes "
