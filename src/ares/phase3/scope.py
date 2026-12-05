@@ -90,7 +90,7 @@ class ScopeManager:
             )
             if requires_access_confirmation and not invitation_verified:
                 raise ScopeError(
-                    "Private or unknown-visibility programs require explicit access verification"
+                    "Private-program invitation or unknown-visibility access must be explicitly verified"
                 )
             rules = connection.execute(
                 "SELECT rule, rule_type, allowed FROM scopes WHERE program_id=? "
@@ -201,7 +201,7 @@ class ScopeManager:
                         )
                         and not approval["invitation_verified"]
                     ):
-                        reason = "private or unknown-visibility program access is not verified"
+                        reason = "private-program invitation or unknown-visibility access is not verified"
                     else:
                         rules = connection.execute(
                             "SELECT rule, rule_type, allowed FROM scopes "
