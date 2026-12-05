@@ -37,6 +37,11 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             requirements.txt
+      - name: Install Qt runtime libraries on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0
       - name: Install project, test, and GUI dependencies
         run: python -m pip install -e ".[test,gui]"
       - name: Verify installed dependencies
