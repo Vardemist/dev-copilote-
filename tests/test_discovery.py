@@ -471,8 +471,13 @@ def test_bugcrowd_scope_unavailable_is_not_authorizable(monkeypatch, tmp_path: P
     assert result.status == "success"
     program = DiscoveryService(database).search_programs(platform="bugcrowd")[0]
     assert program["status"] == "scope_unavailable"
-    assert program["in_scope_json"] is None
+    assert json.loads(program["in_scope_json"]) == []
+    assert json.loads(program["out_of_scope_json"]) == []
     assert "Scope is unpublished" in program["access_conditions"]
+    with database.connect() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM scopes WHERE program_id=?", (program["id"],)
+        ).fetchone()[0] == 0
 
 
 def test_cli_accepts_bugcrowd_api_sync():
