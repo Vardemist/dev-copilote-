@@ -245,3 +245,105 @@ def test_bugcrowd_client_retries_rate_limit_using_retry_after():
     assert records == ()
     assert calls["count"] == 2
     sleep.assert_called_once_with(2.0)
+
+
+def test_bugcrowd_client_parses_http_date_retry_after():
+    import urllib.error
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta, timezone
+
+    body = {"data": [], "pagination": {"offset": 0, "limit": 100, "total_count": 0, "has_more": False}}
+    calls = {"count": 0}
+    headers = {"Retry-After": format_datetime(
+        datetime(2015, 10, 21, 7, 28, tzinfo=timezone.utc), usegmt=True
+    )}
+    error = urllib.error.HTTPError(
+        "https://hacker-api.bugcrowd.com/v1/engagements",
+        429, "Too Many Requests", headers, io.BytesIO(b"rate limited"),
+    )
+
+    class _RetryOpener:
+        def open(self, request, timeout):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise error
+            return _Response(body)
+
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=_RetryOpener()):
+        with patch("ares.discovery.api.time.sleep") as sleep:
+            assert BugcrowdResearcherAPI("Token secret").list_engagements() == ()
+    assert calls["count"] == 2
+    sleep.assert_called_once_with(1.0)
+
+
+def test_bugcrowd_client_stops_after_bounded_rate_limit_retries():
+    import urllib.error
+
+    error = urllib.error.HTTPError(
+        "https://hacker-api.bugcrowd.com/v1/engagements",
+        429, "Too Many Requests", {"Retry-After": "1"}, io.BytesIO(b"rate limited"),
+    )
+
+    class _AlwaysLimited:
+        calls = 0
+        def open(self, request, timeout):
+            self.calls += 1
+            raise error
+
+    opener = _AlwaysLimited()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        with patch("ares.discovery.api.time.sleep") as sleep:
+            with pytest.raises(ResearcherAPIError, match="HTTP 429"):
+                BugcrowdResearcherAPI("Token secret").list_engagements()
+    assert opener.calls == 3
+    assert sleep.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "scope_payload",
+    [
+        {"engagement_id": "eng-1", "in_scope": None, "out_of_scope": [], "vrt_exclusions": []},
+        {"engagement_id": "eng-1", "in_scope": ["app.example.com"], "out_of_scope": [], "vrt_exclusions": []},
+        {"engagement_id": "eng-1", "in_scope": [{"value": " " }], "out_of_scope": [], "vrt_exclusions": []},
+        {"engagement_id": "eng-1", "in_scope": [{"value": "x" * 2049}], "out_of_scope": [], "vrt_exclusions": []},
+    ],
+)
+def test_bugcrowd_client_rejects_malformed_scope_payloads(scope_payload):
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(scope_payload)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        with pytest.raises(ResearcherAPIError):
+            BugcrowdResearcherAPI("Token secret").get_engagement_scope("eng-1")
+
+
+def test_bugcrowd_client_rejects_redirect_without_following_it():
+    import urllib.error
+
+    redirect = urllib.error.HTTPError(
+        "https://hacker-api.bugcrowd.com/v1/engagements",
+        302, "Found", {"Location": "https://attacker.example/collect"}, io.BytesIO(b""),
+    )
+
+    class _RedirectOpener:
+        calls = 0
+        def open(self, request, timeout):
+            self.calls += 1
+            raise redirect
+
+    opener = _RedirectOpener()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        with pytest.raises(ResearcherAPIError, match="HTTP 302"):
+            BugcrowdResearcherAPI("Token secret").list_engagements()
+    assert opener.calls == 1
+
+
+def test_bugcrowd_client_rejects_oversized_response():
+    from ares.discovery.api import MAX_RESPONSE_BYTES
+
+    class _LargeResponse(_Response):
+        def read(self, size=-1):
+            return b"x" * (MAX_RESPONSE_BYTES + 1)
+
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _LargeResponse({})})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        with pytest.raises(ResearcherAPIError, match="size limit"):
+            BugcrowdResearcherAPI("Token secret").list_engagements()

@@ -288,6 +288,13 @@ class DiscoveryService:
                 else:
                     program_status = "scope_unavailable"
 
+                # An unpublished or redacted policy is an explicit absence of
+                # usable authorization data. Clear previously imported rules
+                # instead of leaving stale targets visible in the scope catalog.
+                if not scope_available:
+                    in_scope = ()
+                    out_of_scope = ()
+
                 slug = engagement.code.strip() if engagement.code else ""
                 path_part = urllib.parse.quote(slug or engagement.external_id, safe="")
                 official_url = f"https://bugcrowd.com/{path_part}"

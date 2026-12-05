@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -173,9 +175,15 @@ class BugcrowdResearcherAPI:
                 try:
                     delay = float(retry_after) if retry_after is not None else 60.0
                 except (TypeError, ValueError):
-                    delay = 60.0
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                    except (TypeError, ValueError, OverflowError):
+                        delay = 60.0
                 if not math.isfinite(delay) or delay < 0:
-                    delay = 60.0
+                    delay = 1.0
                 # Bugcrowd documents a shared read limit of 60 requests/minute.
                 # Honor Retry-After rather than failing an otherwise valid sync.
                 time.sleep(min(max(delay, 1.0), 120.0))

@@ -23,8 +23,10 @@ jobs:
           - os: windows-latest
             python-version: "3.13"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Set Git default branch to avoid init hints
+        run: git config --global init.defaultBranch main
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -38,3 +40,28 @@ jobs:
         run: python -m compileall -q src tests
       - name: Check patch whitespace
         run: git diff --check
+
+  linux-discovery-hardening:
+    name: Linux discovery and scope regression tests (Python 3.13)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set Git default branch to avoid init hints
+        run: git config --global init.defaultBranch main
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install project and test dependencies
+        run: python -m pip install -e ".[test]"
+      - name: Verify installed dependencies
+        run: python -m pip check
+      - name: Run discovery and scope tests with Python deprecations treated as errors
+        run: >-
+          python -W error::DeprecationWarning -m pytest -ra
+          tests/test_discovery_api.py
+          tests/test_discovery_bugcrowd_sync.py
+          tests/test_discovery.py
+          tests/test_phase3.py
+      - name: Compile Python sources and tests
+        run: python -m compileall -q src tests
