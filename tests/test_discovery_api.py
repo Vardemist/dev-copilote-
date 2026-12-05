@@ -175,3 +175,42 @@ def test_bugcrowd_client_rejects_malformed_or_untrusted_urls(url):
     from ares.discovery.api import _trusted_api_url
 
     assert _trusted_api_url(url) is False
+
+
+def test_bugcrowd_client_fetches_structured_engagement_scope():
+    payload = {
+        "engagement_id": "eng-1",
+        "vrt_version": "1.14",
+        "last_updated_at": "2026-12-01T10:00:00Z",
+        "in_scope": [{"type": "website", "value": "app.example.com", "description": "App"}],
+        "out_of_scope": [{"type": "website", "value": "admin.example.com", "reason": "Excluded"}],
+        "vrt_exclusions": [{"id": "rule-1", "exclusion_type": "conditional", "notes": "Review"}],
+    }
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(payload)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        scope = BugcrowdResearcherAPI("Token secret").get_engagement_scope("eng-1")
+    assert scope["in_scope"][0]["value"] == "app.example.com"
+    assert scope["out_of_scope"][0]["value"] == "admin.example.com"
+    assert scope["vrt_exclusions"][0]["id"] == "rule-1"
+
+
+def test_bugcrowd_client_treats_scope_not_published_as_unavailable():
+    import urllib.error
+    body = json.dumps({"errors": [{"code": "scope_not_published"}]}).encode()
+    error = urllib.error.HTTPError(
+        "https://hacker-api.bugcrowd.com/v1/engagements/eng-1/scope",
+        404, "Not Found", {}, io.BytesIO(body),
+    )
+    opener = type("Opener", (), {"open": lambda self, request, timeout: (_ for _ in ()).throw(error)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        assert BugcrowdResearcherAPI("Token secret").get_engagement_scope("eng-1") is None
+
+
+def test_bugcrowd_client_rejects_mismatched_scope_id():
+    payload = {
+        "engagement_id": "other", "in_scope": [], "out_of_scope": [], "vrt_exclusions": [],
+    }
+    opener = type("Opener", (), {"open": lambda self, request, timeout: _Response(payload)})()
+    with patch("ares.discovery.api.urllib.request.build_opener", return_value=opener):
+        with pytest.raises(ResearcherAPIError, match="mismatched"):
+            BugcrowdResearcherAPI("Token secret").get_engagement_scope("eng-1")

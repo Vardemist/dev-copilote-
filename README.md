@@ -506,3 +506,18 @@ approval. A scope change invalidates the approval and causes the workflow to
 fail closed. The workflow report is an analysis of locally stored evidence;
 it does not assert that a vulnerability is confirmed. Resume, cancellation,
 and multi-step active operations are not part of this first increment.
+
+
+### Bugcrowd Researcher API synchronization
+
+Configure a Bugcrowd researcher token (the complete Authorization value, including its `Token ` prefix) in the operating-system keyring:
+
+```bash
+ares credentials set bugcrowd
+ares programs api-preview bugcrowd --limit 100
+ares programs api-sync bugcrowd
+```
+
+The synchronization imports up to 500 engagements and fetches each published scope using the read-only Hacker API. Included and excluded target values are stored separately; VRT exclusions and scope metadata are retained as policy metadata. Programs whose scope is unpublished or redacted are marked `scope_unavailable` and cannot pass ARES authorization checks. Unknown engagement states are not promoted to active. Private-program invitation status is never inferred from API visibility and must be confirmed separately during human authorization. No reconnaissance, scanning, or submission is started by synchronization.
+
+The Bugcrowd source is registered as an enabled discovery source after the explicit `api-sync` command, so the existing ARES synchronization watcher can refresh it on subsequent cycles. Synchronization is read-only and bounded to 500 engagements per run; unseen records are never automatically deleted or marked inactive based on a truncated snapshot.

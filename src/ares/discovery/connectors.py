@@ -52,10 +52,10 @@ class BugcrowdConnector(DisabledPlatformConnector):
 
     def __init__(self) -> None:
         super().__init__(
-            "Read-only authenticated engagement preview is available through "
-            "'ares programs api-preview bugcrowd'. Synchronization into the local "
-            "program catalogue and scope import are not yet implemented. The API "
-            "requires a researcher token and verified identity.",
+            "Authenticated read-only synchronization is available through "
+            "'ares programs api-sync bugcrowd'. The connector imports published "
+            "scope data but never starts reconnaissance. It requires a researcher "
+            "token and verified identity.",
             "https://docs.bugcrowd.com/hacker-api/getting-started/",
         )
 

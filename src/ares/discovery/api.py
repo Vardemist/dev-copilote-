@@ -26,6 +26,10 @@ class EngagementSummary:
     engagement_type: str | None
     updated_at: str | None
     scope_url: str | None
+    tagline: str | None = None
+    safe_harbor_status: str | None = None
+    industry: str | None = None
+    created_at: str | None = None
 
 
 class BugcrowdResearcherAPI:
@@ -89,6 +93,10 @@ class BugcrowdResearcherAPI:
                         engagement_type=_optional_string(attributes.get("engagement_type")),
                         updated_at=_optional_string(attributes.get("updated_at")),
                         scope_url=scope_url,
+                        tagline=_optional_string(attributes.get("tagline")),
+                        safe_harbor_status=_optional_string(attributes.get("safe_harbor_status")),
+                        industry=_optional_string(attributes.get("industry")),
+                        created_at=_optional_string(attributes.get("created_at")),
                     )
                 )
                 if len(results) >= limit:
@@ -102,7 +110,35 @@ class BugcrowdResearcherAPI:
             offset += len(data)
         return tuple(results)
 
-    def _get(self, url: str) -> dict[str, Any]:
+    def get_engagement_scope(self, engagement_id: str) -> dict[str, Any] | None:
+        """Fetch one published scope; None means Bugcrowd has not published it."""
+        if not isinstance(engagement_id, str) or not engagement_id.strip():
+            raise ValueError("Engagement ID is required")
+        if len(engagement_id) > 100 or any(
+            character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+            for character in engagement_id
+        ):
+            raise ValueError("Engagement ID contains unsupported characters")
+        url = f"{BASE_URL}/{urllib.parse.quote(engagement_id, safe='')}/scope"
+        payload = self._get(url, allow_scope_not_published=True)
+        if payload is None:
+            return None
+        if payload.get("engagement_id") != engagement_id:
+            raise ResearcherAPIError("Bugcrowd returned a mismatched engagement scope")
+        for field in ("in_scope", "out_of_scope", "vrt_exclusions"):
+            if not isinstance(payload.get(field), list):
+                raise ResearcherAPIError(f"Bugcrowd scope field {field} is invalid")
+        for field in ("in_scope", "out_of_scope"):
+            for item in payload[field]:
+                if not isinstance(item, dict) or not isinstance(item.get("value"), str):
+                    raise ResearcherAPIError(f"Bugcrowd scope field {field} contains an invalid target")
+                if not item["value"].strip() or len(item["value"]) > 2048:
+                    raise ResearcherAPIError(f"Bugcrowd scope field {field} contains an invalid target")
+        return payload
+
+    def _get(
+        self, url: str, *, allow_scope_not_published: bool = False
+    ) -> dict[str, Any] | None:
         if not _trusted_api_url(url):
             raise ResearcherAPIError("Refusing to send credentials to an untrusted host")
         request = urllib.request.Request(
@@ -125,6 +161,19 @@ class BugcrowdResearcherAPI:
                     )
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            # The scope endpoint uses a structured 404 code when no scope is published.
+            # Inspect it without ever copying the response body into an exception.
+            if allow_scope_not_published and exc.code == 404:
+                try:
+                    error_payload = json.loads(exc.read(MAX_RESPONSE_BYTES + 1).decode("utf-8"))
+                    errors = error_payload.get("errors", []) if isinstance(error_payload, dict) else []
+                    if any(
+                        isinstance(item, dict) and item.get("code") == "scope_not_published"
+                        for item in errors
+                    ):
+                        return None
+                except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+                    pass
             # Never include response bodies or request headers: they may contain secrets.
             raise ResearcherAPIError(
                 f"Bugcrowd API request failed with HTTP {exc.code}"

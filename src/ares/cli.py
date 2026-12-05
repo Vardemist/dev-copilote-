@@ -348,6 +348,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     api_preview.add_argument("platform", choices=["bugcrowd"])
     api_preview.add_argument("--limit", type=int, default=100)
+    api_sync = programs_sub.add_parser(
+        "api-sync", help="Synchronize authenticated researcher API programs and published scope"
+    )
+    api_sync.add_argument("platform", choices=["bugcrowd"])
     listing = programs_sub.add_parser("list", help="List stored programs")
     listing.add_argument("--platform")
     search = programs_sub.add_parser("search", help="Search stored programs")
@@ -1479,6 +1483,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "programs":
         service = DiscoveryService(storage)
         try:
+            if args.programs_command == "api-sync":
+                if args.platform != "bugcrowd":
+                    raise ValueError("Unsupported researcher API platform")
+                return int(not _print_sync_results(service.sync_bugcrowd()))
             if args.programs_command == "api-preview":
                 from .discovery.api import BugcrowdResearcherAPI
                 from .secrets import SecretStore
